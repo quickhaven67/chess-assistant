@@ -18,6 +18,8 @@ void EngineStart(void);
 
 void EngineGo(const char *fen, int depth, int elo, int multipv, EngineResultBlock done);
 
+void EngineGoSearchMoves(const char *fen, int depth, int elo, int multipv, const char *searchMoves, EngineResultBlock done);
+
 int StockfishLegalMoves(const char *fen, char *out, int maxMoves);
 
 bool StockfishFenLegal(const char *fen);

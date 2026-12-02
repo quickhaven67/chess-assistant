@@ -220,7 +220,7 @@ extern "C" bool MaiaLoadEmbedded(void) {
     }
 }
 
-extern "C" void MaiaGo(const char *fen, int selfElo, int oppoElo, MaiaResultBlock done) {
+extern "C" void MaiaGoFiltered(const char *fen, int selfElo, int oppoElo, char pieceFilterUpper, MaiaResultBlock done) {
     MaiaResult res = {};
     if (!fen || !*fen) { if (done) done(res); return; }
 
@@ -232,9 +232,8 @@ extern "C" void MaiaGo(const char *fen, int selfElo, int oppoElo, MaiaResultBloc
     if (!model) { if (done) done(res); return; }
 
     int sideBlack = 0;
-    {
-        char b[64]; parseFenBoard(fen, b, &sideBlack);
-    }
+    char parsedBoard[64];
+    parseFenBoard(fen, parsedBoard, &sideBlack);
 
     char legalBuf[256 * 6];
     int legalCount = StockfishLegalMoves(fen, legalBuf, 256);
@@ -270,6 +269,15 @@ extern "C" void MaiaGo(const char *fen, int selfElo, int oppoElo, MaiaResultBloc
         std::vector<Cand> cands;
         for (int i = 0; i < legalCount; i++) {
             std::string uci(&legalBuf[i * 6]);
+            if (pieceFilterUpper && uci.size() >= 2) {
+                int ff = uci[0] - 'a';
+                int fr = uci[1] - '1';
+                if (ff >= 0 && ff < 8 && fr >= 0 && fr < 8) {
+                    char pc = parsedBoard[fr * 8 + ff];
+                    char up = (pc >= 'a' && pc <= 'z') ? (char)(pc - 32) : pc;
+                    if (up != pieceFilterUpper) continue;
+                }
+            }
             std::string modelUci = sideBlack ? mirrorUci(uci) : uci;
             auto it = gMoveIdx.find(modelUci);
             if (it == gMoveIdx.end()) continue;
@@ -312,4 +320,8 @@ extern "C" void MaiaGo(const char *fen, int selfElo, int oppoElo, MaiaResultBloc
     }
 
     if (done) done(res);
+}
+
+extern "C" void MaiaGo(const char *fen, int selfElo, int oppoElo, MaiaResultBlock done) {
+    MaiaGoFiltered(fen, selfElo, oppoElo, 0, done);
 }

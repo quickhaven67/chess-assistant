@@ -20,6 +20,7 @@ bool MaiaLoad(const char *mlpackagePath);
 bool MaiaLoadEmbedded(void);
 bool MaiaAvailable(void);
 void MaiaGo(const char *fen, int selfElo, int oppoElo, MaiaResultBlock done);
+void MaiaGoFiltered(const char *fen, int selfElo, int oppoElo, char pieceFilterUpper, MaiaResultBlock done);
 
 #ifdef __cplusplus
 }

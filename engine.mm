@@ -85,7 +85,7 @@ OutBuf gOut;
 #define MAXPV 8
 struct Cand { std::string move; bool hasScore = false; bool isMate = false; int score = 0; bool filled = false; };
 
-struct Req { std::string fen; int depth; int elo; int multipv; EngineResultBlock cb; };
+struct Req { std::string fen; int depth; int elo; int multipv; std::string searchMoves; EngineResultBlock cb; };
 
 std::mutex        gReqMutex;
 std::deque<Req>   gQueue;
@@ -133,7 +133,12 @@ void startNext_locked() {
     resetCands();
     applyOptions(r.elo, r.multipv);
     gIn.push(std::string("position fen ") + r.fen + "\n");
-    gIn.push(std::string("go depth ") + std::to_string(r.depth) + "\n");
+    std::string goCmd = std::string("go depth ") + std::to_string(r.depth);
+    if (!r.searchMoves.empty()) {
+        goCmd += " searchmoves " + r.searchMoves;
+    }
+    goCmd += "\n";
+    gIn.push(goCmd);
 }
 
 void handleLine(const std::string &ln) {
@@ -255,7 +260,7 @@ extern "C" void EngineStart(void) {
     });
 }
 
-extern "C" void EngineGo(const char *fen, int depth, int elo, int multipv, EngineResultBlock done) {
+extern "C" void EngineGoSearchMoves(const char *fen, int depth, int elo, int multipv, const char *searchMoves, EngineResultBlock done) {
     if (!fen || !*fen) {
         if (done) done(nullptr, 0);
         return;
@@ -264,6 +269,7 @@ extern "C" void EngineGo(const char *fen, int depth, int elo, int multipv, Engin
     if (depth < 1) depth = 1;
     if (multipv < 1) multipv = 1; if (multipv > MAXPV) multipv = MAXPV;
 
+    std::string sm = (searchMoves && *searchMoves) ? std::string(searchMoves) : std::string();
     std::deque<EngineResultBlock> evicted;
     {
         std::lock_guard<std::mutex> lk(gReqMutex);
@@ -271,10 +277,14 @@ extern "C" void EngineGo(const char *fen, int depth, int elo, int multipv, Engin
             if (gQueue.front().cb) evicted.push_back(gQueue.front().cb);
             gQueue.pop_front();
         }
-        gQueue.push_back(Req{ std::string(fen), depth, elo, multipv, [done copy] });
+        gQueue.push_back(Req{ std::string(fen), depth, elo, multipv, sm, [done copy] });
         startNext_locked();
     }
     for (auto &cb : evicted) cb(nullptr, 0);
+}
+
+extern "C" void EngineGo(const char *fen, int depth, int elo, int multipv, EngineResultBlock done) {
+    EngineGoSearchMoves(fen, depth, elo, multipv, nullptr, done);
 }
 
 extern "C" bool StockfishFenLegal(const char *fen) {

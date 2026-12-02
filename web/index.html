@@ -37,7 +37,8 @@ a { color: inherit; }
 .logo i { display: block; }
 .logo i:nth-child(odd) { background: var(--board-l); }
 .logo i:nth-child(even) { background: var(--board-d); }
-.piece { position: relative; margin-top: -84px; font-size: 52px; line-height: 1; filter: drop-shadow(0 6px 10px rgba(0,0,0,.4)); }
+.piece { position: relative; margin-top: -80px; width: 52px; height: 52px; margin-left: auto; margin-right: auto; filter: drop-shadow(0 6px 10px rgba(0,0,0,.4)); display: grid; place-items: center; }
+.piece svg { width: 46px; height: 46px; fill: #ffffff; stroke: #0e1116; stroke-width: 1.25; }
 h1 { font-size: 40px; font-weight: 700; letter-spacing: -.02em; margin: 40px 0 10px; }
 .tag { color: var(--dim); font-size: 17px; max-width: 540px; margin: 0 auto 28px; }
 .pill { display: inline-block; font-family: var(--mono); font-size: 12px; color: var(--accent);
@@ -75,7 +76,11 @@ footer a { color: var(--accent); text-decoration: none; }
 
   <header class="hero">
     <div class="logo"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
-    <div class="piece">&#9822;</div>
+    <div class="piece" aria-hidden="true">
+      <svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+        <path d="M6 20.5h12l-.8-4c1.8-4.5 1.3-8.5-.7-11L14 3l-1.2 2.2L7 8.2l-.8 3 2.3.8 3.3-1.5c-.3 3-2.3 4.5-3.8 6.5L6 20.5z"/>
+      </svg>
+    </div>
     <div class="pill">v2.5.2 &middot; Stockfish&nbsp;18 + Maia&nbsp;3</div>
     <h1>Chess Assistant</h1>
     <p class="tag">On-device move suggestions for Chess.com &mdash; best moves from Stockfish, or human-like moves from the Maia&nbsp;3 neural engine, drawn right on the board.</p>
@@ -92,7 +97,7 @@ footer a { color: var(--accent); text-decoration: none; }
       <div class="step"><div class="n">1</div><div><strong>Add the repo</strong><p>Tap <em>Add to Sileo</em> above, or add this URL manually in Sileo &rarr; Sources.</p>
         <div class="repo-url"><span id="repoText">https://itzzace.github.io/chess-assistant/</span><button class="copy" id="copyBtn">Copy</button></div></div></div>
       <div class="step"><div class="n">2</div><div><strong>Install Chess Assistant</strong><p>Find it in the repo and install, then respring.</p></div></div>
-      <div class="step"><div class="n">3</div><div><strong>Open Chess.com</strong><p>Tap the floating <code>&#9822;</code> button &rarr; settings. Toggle <strong>Maia</strong> for human-like play, set your ELO, and start a game.</p></div></div>
+      <div class="step"><div class="n">3</div><div><strong>Open Chess.com</strong><p>Tap the floating crown button &rarr; settings. Toggle <strong>Maia</strong> for human-like play, set your ELO, and start a game.</p></div></div>
     </div>
   </section>
 

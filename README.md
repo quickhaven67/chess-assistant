@@ -13,12 +13,15 @@ Two engines to pick from. Stockfish 18 is statically linked with its NNUE nets e
 - Centipawn or win percentage on the floating button
 - Move Analysis grades every move you play from Brilliant to Blunder, tracks accuracy, and shows the full breakdown in the settings panel
 - Auto Play answers for you once your opponent moves. The delay is adjustable from 0 to 5 seconds with about a second of random jitter, and roughly 10% of the time it plays the second-best move so the choices look less mechanical. In puzzles it always plays the correct solution.
-- Long-press the floating ♟ button to pause or resume the assistant right away
+- Long-press the floating crown button to pause or resume the assistant right away
 - Live detection of about 40 openings, including the Ruy Lopez, Najdorf, Caro-Kann and Queen's Gambit, shown in the panel
 - One tap copies the current FEN to your clipboard
 - Accuracy stats, move grades and opening tracking reset when a game ends, detected on-device from checkmate or stalemate
 - Arrow styling: color by eval or solid green, thin to thick shafts, adjustable opacity
-- A ⚡ button that applies safer settings in one tap (ELO 1000, Maia on, Auto Play off)
+- Assist Side (`Auto`, `White`, `Black`, `Both`) and Assist Piece (`All`, Pawn, Knight, Bishop, Rook, Queen, King) filters
+- Draw Mode lets you drag on the board to draw straight or L-shaped knight arrows and tap squares to highlight them
+- Stalemate Guard highlights all squares seen by your pieces when the assistant is paused and the opponent only has a King remaining
+- Ban-Safe Preset button applies safer settings in one tap (ELO 1000, Maia on, Auto Play off)
 
 Works in online games, bot games and puzzles.
 
@@ -41,8 +44,8 @@ Download the iOS 16 or 17 IPA from the [releases page](https://github.com/itzzac
 ## Usage
 
 1. Open Chess.com and start any game.
-2. Tap the floating ♟ button to open the settings panel. Long-press it to pause or resume instantly.
-3. Set your ELO and turn on Maia, Auto Play or Move Analysis as you like. The ⚡ button applies safer settings for you.
+2. Tap the floating crown button to open the settings panel. Long-press it to pause or resume instantly.
+3. Set your ELO and turn on Maia, Auto Play, Assist Side/Piece, Draw Mode, Stalemate Guard, or Move Analysis as you like. The Ban-Safe Preset button applies safer settings for you.
 4. Arrows appear on the board when it's your turn. With Auto Play on, the move gets played for you.
 
 Debug Log in the panel shows recent events such as FEN detection, engine responses and which hooks installed. FEN copies the current position.
@@ -87,12 +90,5 @@ CI does all of this automatically. See [.github/workflows/build.yml](.github/wor
 | `web/` | Landing page / repo site |
 | `Makefile` | Theos tweak build (`com.chess.assistant`, rootless) |
 | `.github/workflows/` | CI: builds libstockfish.a + .deb, publishes releases & apt repo |
-
-## Credits
-
-- Made by @epicccccc ([YouTube](https://youtube.com/@epicccccc), Discord: `itzzace.`)
-- Yousseif ([usif-x](https://github.com/usif-x)) upgraded the engine to Stockfish 18 and added Auto Play with human-like timing and puzzle solving, quick pause, opening detection, Copy FEN, auto stats reset and other tweak updates
-- [Stockfish](https://stockfishchess.org), the GPL v3 chess engine
-- [Maia 3](https://github.com/CSSLab/maia3), human-like chess AI
 
 Licensed under GPL v3 where applicable, because of the Stockfish linkage.

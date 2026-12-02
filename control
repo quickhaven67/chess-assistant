@@ -5,6 +5,6 @@ Version: 2.5.2
 Architecture: iphoneos-arm64
 Description: On-device chess move assistant with bundled Stockfish 18 and Maia 3 engines.
              Human-like or best-move suggestions from 400 to 3500 ELO, arrows on the board.
-Maintainer: epic
-Author: epic
+Maintainer: Chess Assistant
+Author: Chess Assistant
 Section: Tweaks

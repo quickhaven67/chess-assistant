@@ -27,8 +27,9 @@
 #define PREF_APJITRNG @"ChessAssist_AutoPlayJitterRange"
 #define PREF_AP2ND    @"ChessAssist_AutoPlaySecondBest"
 #define PREF_AP2NDPCT @"ChessAssist_AutoPlaySecondBestPct"
-#define PREF_ASSIST_SIDE @"ChessAssist_AssistSide"
-#define PREF_STALEMATE   @"ChessAssist_StalemateGuard"
+#define PREF_ASSIST_SIDE  @"ChessAssist_AssistSide"
+#define PREF_ASSIST_PIECE @"ChessAssist_AssistPiece"
+#define PREF_STALEMATE    @"ChessAssist_StalemateGuard"
 #define DEFAULT_ELO  800
 
 static NSInteger gElo     = DEFAULT_ELO;
@@ -40,7 +41,8 @@ static NSDate   *gLastFetch = nil;
 static __weak id gOnlineGame = nil;
 static NSDate   *gLoadTime = nil;
 static NSInteger gMyColor = -1;
-static NSInteger gAssistSide = 0; // 0=Auto, 1=White, 2=Black, 3=Both
+static NSInteger gAssistSide = 0;  // 0=Auto, 1=White, 2=Black, 3=Both
+static NSInteger gAssistPiece = 0; // 0=All, 1=Pawn, 2=Knight, 3=Bishop, 4=Rook, 5=Queen, 6=King
 static BOOL      gStalemateGuard = YES;
 static BOOL      gDrawMode = NO;
 static NSInteger gDrawColorIdx = 0;
@@ -146,6 +148,7 @@ static void savePrefs(void) {
     [d setBool:gAutoPlaySecondBest forKey:PREF_AP2ND];
     [d setInteger:gAutoPlaySecondBestPct forKey:PREF_AP2NDPCT];
     [d setInteger:gAssistSide forKey:PREF_ASSIST_SIDE];
+    [d setInteger:gAssistPiece forKey:PREF_ASSIST_PIECE];
     [d setBool:gStalemateGuard forKey:PREF_STALEMATE];
     [d synchronize];
 }
@@ -179,8 +182,10 @@ static void loadPrefs(void) {
         gAutoPlaySecondBestPct = [d integerForKey:PREF_AP2NDPCT];
     }
     if ([d objectForKey:PREF_ASSIST_SIDE]) gAssistSide = [d integerForKey:PREF_ASSIST_SIDE];
+    if ([d objectForKey:PREF_ASSIST_PIECE]) gAssistPiece = [d integerForKey:PREF_ASSIST_PIECE];
     if ([d objectForKey:PREF_STALEMATE]) gStalemateGuard = [d boolForKey:PREF_STALEMATE];
     if (gAssistSide < 0 || gAssistSide > 3) gAssistSide = 0;
+    if (gAssistPiece < 0 || gAssistPiece > 6) gAssistPiece = 0;
     if (gArrowAlpha < 0.3) gArrowAlpha = 0.3;
     if (gArrowAlpha > 1.0) gArrowAlpha = 1.0;
     if (gArrowThick < 0.7) gArrowThick = 0.7;
@@ -221,6 +226,137 @@ static UIImage *chSymbol(NSString *name, CGFloat ptSize, UIImageSymbolWeight wei
     return nil;
 }
 
+static char assistPieceChar(void) {
+    static const char kMap[] = {0, 'P', 'N', 'B', 'R', 'Q', 'K'};
+    return (gAssistPiece >= 0 && gAssistPiece <= 6) ? kMap[gAssistPiece] : 0;
+}
+
+static NSString *assistPieceName(NSInteger idx) {
+    switch (idx) {
+        case 1: return @"Pawn";
+        case 2: return @"Knight";
+        case 3: return @"Bishop";
+        case 4: return @"Rook";
+        case 5: return @"Queen";
+        case 6: return @"King";
+        default: return @"All";
+    }
+}
+
+static UIImage *chPieceVectorIcon(NSInteger pieceIdx, CGFloat size) {
+    if (pieceIdx < 1 || pieceIdx > 6) return nil;
+    CGSize canvas = CGSizeMake(size, size);
+    UIGraphicsBeginImageContextWithOptions(canvas, NO, 0);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) { UIGraphicsEndImageContext(); return nil; }
+    CGFloat s = size / 24.0;
+    CGContextScaleCTM(ctx, s, s);
+    [[UIColor whiteColor] setFill];
+    [[UIColor whiteColor] setStroke];
+
+    UIBezierPath *p = [UIBezierPath bezierPath];
+    switch (pieceIdx) {
+        case 1: { // Pawn
+            [p appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(9.0, 3.0, 6.0, 6.0)]];
+            [p moveToPoint:CGPointMake(8.0, 10.5)];
+            [p addLineToPoint:CGPointMake(16.0, 10.5)];
+            [p addLineToPoint:CGPointMake(14.5, 16.5)];
+            [p addLineToPoint:CGPointMake(17.5, 20.5)];
+            [p addLineToPoint:CGPointMake(6.5, 20.5)];
+            [p addLineToPoint:CGPointMake(9.5, 16.5)];
+            [p closePath];
+            break;
+        }
+        case 2: { // Knight
+            [p moveToPoint:CGPointMake(6.0, 20.5)];
+            [p addLineToPoint:CGPointMake(18.0, 20.5)];
+            [p addLineToPoint:CGPointMake(17.2, 16.5)];
+            [p addCurveToPoint:CGPointMake(16.5, 5.5) controlPoint1:CGPointMake(19.0, 12.0) controlPoint2:CGPointMake(18.5, 8.0)];
+            [p addLineToPoint:CGPointMake(14.0, 3.0)];
+            [p addLineToPoint:CGPointMake(12.8, 5.2)];
+            [p addLineToPoint:CGPointMake(7.0, 8.2)];
+            [p addLineToPoint:CGPointMake(6.2, 11.2)];
+            [p addLineToPoint:CGPointMake(8.5, 12.0)];
+            [p addLineToPoint:CGPointMake(11.8, 10.5)];
+            [p addCurveToPoint:CGPointMake(8.0, 17.0) controlPoint1:CGPointMake(11.5, 13.5) controlPoint2:CGPointMake(9.5, 15.0)];
+            [p closePath];
+            break;
+        }
+        case 3: { // Bishop
+            [p appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(10.7, 2.2, 2.6, 2.6)]];
+            [p moveToPoint:CGPointMake(12.0, 5.2)];
+            [p addCurveToPoint:CGPointMake(16.0, 12.5) controlPoint1:CGPointMake(15.5, 7.2) controlPoint2:CGPointMake(16.8, 10.0)];
+            [p addLineToPoint:CGPointMake(14.6, 16.2)];
+            [p addLineToPoint:CGPointMake(17.5, 20.5)];
+            [p addLineToPoint:CGPointMake(6.5, 20.5)];
+            [p addLineToPoint:CGPointMake(9.4, 16.2)];
+            [p addLineToPoint:CGPointMake(8.0, 12.5)];
+            [p addCurveToPoint:CGPointMake(12.0, 5.2) controlPoint1:CGPointMake(7.2, 10.0) controlPoint2:CGPointMake(8.5, 7.2)];
+            [p closePath];
+            break;
+        }
+        case 4: { // Rook
+            [p moveToPoint:CGPointMake(6.5, 4.0)];
+            [p addLineToPoint:CGPointMake(9.0, 4.0)];
+            [p addLineToPoint:CGPointMake(9.0, 6.2)];
+            [p addLineToPoint:CGPointMake(10.8, 6.2)];
+            [p addLineToPoint:CGPointMake(10.8, 4.0)];
+            [p addLineToPoint:CGPointMake(13.2, 4.0)];
+            [p addLineToPoint:CGPointMake(13.2, 6.2)];
+            [p addLineToPoint:CGPointMake(15.0, 6.2)];
+            [p addLineToPoint:CGPointMake(15.0, 4.0)];
+            [p addLineToPoint:CGPointMake(17.5, 4.0)];
+            [p addLineToPoint:CGPointMake(17.5, 8.8)];
+            [p addLineToPoint:CGPointMake(15.5, 10.2)];
+            [p addLineToPoint:CGPointMake(15.5, 16.8)];
+            [p addLineToPoint:CGPointMake(18.0, 20.5)];
+            [p addLineToPoint:CGPointMake(6.0, 20.5)];
+            [p addLineToPoint:CGPointMake(8.5, 16.8)];
+            [p addLineToPoint:CGPointMake(8.5, 10.2)];
+            [p addLineToPoint:CGPointMake(6.5, 8.8)];
+            [p closePath];
+            break;
+        }
+        case 5: { // Queen
+            [p appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(3.6, 5.8, 2.2, 2.2)]];
+            [p appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(7.6, 3.6, 2.2, 2.2)]];
+            [p appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(14.2, 3.6, 2.2, 2.2)]];
+            [p appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(18.2, 5.8, 2.2, 2.2)]];
+            [p moveToPoint:CGPointMake(5.0, 8.5)];
+            [p addLineToPoint:CGPointMake(8.6, 13.0)];
+            [p addLineToPoint:CGPointMake(9.2, 6.2)];
+            [p addLineToPoint:CGPointMake(12.0, 12.2)];
+            [p addLineToPoint:CGPointMake(14.8, 6.2)];
+            [p addLineToPoint:CGPointMake(15.4, 13.0)];
+            [p addLineToPoint:CGPointMake(19.0, 8.5)];
+            [p addLineToPoint:CGPointMake(17.0, 17.0)];
+            [p addLineToPoint:CGPointMake(18.0, 20.5)];
+            [p addLineToPoint:CGPointMake(6.0, 20.5)];
+            [p addLineToPoint:CGPointMake(7.0, 17.0)];
+            [p closePath];
+            break;
+        }
+        case 6: { // King
+            [p appendPath:[UIBezierPath bezierPathWithRect:CGRectMake(11.1, 2.2, 1.8, 5.0)]];
+            [p appendPath:[UIBezierPath bezierPathWithRect:CGRectMake(9.5, 3.6, 5.0, 1.8)]];
+            [p moveToPoint:CGPointMake(6.2, 9.2)];
+            [p addCurveToPoint:CGPointMake(12.0, 8.5) controlPoint1:CGPointMake(7.5, 7.2) controlPoint2:CGPointMake(10.5, 7.2)];
+            [p addCurveToPoint:CGPointMake(17.8, 9.2) controlPoint1:CGPointMake(13.5, 7.2) controlPoint2:CGPointMake(16.5, 7.2)];
+            [p addCurveToPoint:CGPointMake(16.5, 16.8) controlPoint1:CGPointMake(19.5, 11.5) controlPoint2:CGPointMake(18.2, 14.8)];
+            [p addLineToPoint:CGPointMake(18.0, 20.5)];
+            [p addLineToPoint:CGPointMake(6.0, 20.5)];
+            [p addLineToPoint:CGPointMake(7.5, 16.8)];
+            [p addCurveToPoint:CGPointMake(6.2, 9.2) controlPoint1:CGPointMake(5.8, 14.8) controlPoint2:CGPointMake(4.5, 11.5)];
+            [p closePath];
+            break;
+        }
+    }
+    [p fill];
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+
 static BOOL shouldAssistSide(int side) {
     if (gAssistSide == 1) return (side == 0);
     if (gAssistSide == 2) return (side == 1);
@@ -243,6 +379,10 @@ static void removeEvalBar(void);
 static void refreshBoardOverlays(UIView *board, NSString *fen);
 static void clearStalemateLayers(void);
 static void setDrawModeEnabled(BOOL enabled);
+static void fetchMove(NSString *fen);
+static int fenSideToMove(NSString *fen);
+static UIView *findBoardArea(UIView *view, int depth);
+static void clampFloatingControlsToScreen(void);
 
 static NSString *formatEvalLabel(double evalUs, BOOL isMate, int mateIn) {
     if (isMate) return [NSString stringWithFormat:@"M%d", abs(mateIn)];
@@ -607,6 +747,80 @@ static UIBezierPath *arrowPath(CGPoint from, CGPoint to, CGFloat headLen, CGFloa
     return path;
 }
 
+static UIBezierPath *buildMoveArrowPath(int fromSq, int toSq, CGRect bounds, BOOL flipped,
+                                        CGFloat headLen, CGFloat headW, CGFloat shaftW) {
+    if (fromSq < 0 || fromSq > 63 || toSq < 0 || toSq > 63 || fromSq == toSq) return nil;
+    CGPoint from = squareToPoint(fromSq, bounds, flipped);
+    CGPoint to   = squareToPoint(toSq,   bounds, flipped);
+
+    int ff = fromSq % 8, fr = fromSq / 8;
+    int tf = toSq % 8,   tr = toSq / 8;
+    int df = tf - ff,    dr = tr - fr;
+    if ((abs(df) == 1 && abs(dr) == 2) || (abs(df) == 2 && abs(dr) == 1)) {
+        int cornerSq = (abs(dr) == 2) ? (tr * 8 + ff) : (fr * 8 + tf);
+        CGPoint corner = squareToPoint(cornerSq, bounds, flipped);
+
+        CGFloat dx1 = corner.x - from.x, dy1 = corner.y - from.y;
+        CGFloat len1 = sqrtf(dx1 * dx1 + dy1 * dy1);
+        CGFloat dx2 = to.x - corner.x, dy2 = to.y - corner.y;
+        CGFloat len2 = sqrtf(dx2 * dx2 + dy2 * dy2);
+        if (len1 >= 1 && len2 >= 1) {
+            CGFloat ux1 = dx1 / len1, uy1 = dy1 / len1;
+            CGFloat ux2 = dx2 / len2, uy2 = dy2 / len2;
+            CGFloat px1 = -uy1, py1 = ux1;
+            CGFloat px2 = -uy2, py2 = ux2;
+            CGFloat cross = ux1 * uy2 - uy1 * ux2;
+            CGFloat hs = shaftW * 0.5;
+            CGFloat hw = headW * 0.5;
+
+            CGPoint neckCenter = CGPointMake(to.x - ux2 * headLen, to.y - uy2 * headLen);
+            CGPoint wingL = CGPointMake(neckCenter.x + px2 * hw, neckCenter.y + py2 * hw);
+            CGPoint wingR = CGPointMake(neckCenter.x - px2 * hw, neckCenter.y - py2 * hw);
+            CGPoint neckL = CGPointMake(neckCenter.x + px2 * hs, neckCenter.y + py2 * hs);
+            CGPoint neckR = CGPointMake(neckCenter.x - px2 * hs, neckCenter.y - py2 * hs);
+
+            CGPoint startL = CGPointMake(from.x + px1 * hs, from.y + py1 * hs);
+            CGPoint startR = CGPointMake(from.x - px1 * hs, from.y - py1 * hs);
+
+            CGPoint elbowOut, elbowIn;
+            if (cross > 0) {
+                // Turning left (CCW in screen coords) -> outer corner is (-px1, -py1) / (-px2, -py2)
+                elbowIn  = CGPointMake(corner.x + px1 * hs + px2 * hs, corner.y + py1 * hs + py2 * hs);
+                elbowOut = CGPointMake(corner.x - px1 * hs - px2 * hs, corner.y - py1 * hs - py2 * hs);
+            } else {
+                elbowIn  = CGPointMake(corner.x - px1 * hs - px2 * hs, corner.y - py1 * hs - py2 * hs);
+                elbowOut = CGPointMake(corner.x + px1 * hs + px2 * hs, corner.y + py1 * hs + py2 * hs);
+            }
+
+            UIBezierPath *path = [UIBezierPath bezierPath];
+            if (cross > 0) {
+                [path moveToPoint:startL];
+                [path addLineToPoint:elbowIn];
+                [path addLineToPoint:neckL];
+                [path addLineToPoint:wingL];
+                [path addLineToPoint:to];
+                [path addLineToPoint:wingR];
+                [path addLineToPoint:neckR];
+                [path addLineToPoint:elbowOut];
+                [path addLineToPoint:startR];
+            } else {
+                [path moveToPoint:startL];
+                [path addLineToPoint:elbowOut];
+                [path addLineToPoint:neckL];
+                [path addLineToPoint:wingL];
+                [path addLineToPoint:to];
+                [path addLineToPoint:wingR];
+                [path addLineToPoint:neckR];
+                [path addLineToPoint:elbowIn];
+                [path addLineToPoint:startR];
+            }
+            [path closePath];
+            return path;
+        }
+    }
+    return arrowPath(from, to, headLen, headW, shaftW);
+}
+
 static void clearArrow(void) {
     if (gArrowLayers) {
         for (CALayer *l in gArrowLayers) [l removeFromSuperlayer];
@@ -624,11 +838,9 @@ static CAShapeLayer *buildArrowLayer(NSString *moveUCI, CGRect bounds, BOOL flip
     if (bounds.size.width < 8) return nil;
 
     CGFloat sqSize = bounds.size.width / 8.0;
-    CGPoint fromPt = squareToPoint(fromSq, bounds, flipped);
-    CGPoint toPt   = squareToPoint(toSq,   bounds, flipped);
-
     CGFloat t = gArrowThick;
-    UIBezierPath *path = arrowPath(fromPt, toPt, sqSize * 0.45, sqSize * 0.65 * t, sqSize * 0.25 * t);
+    UIBezierPath *path = buildMoveArrowPath(fromSq, toSq, bounds, flipped,
+                                            sqSize * 0.45, sqSize * 0.65 * t, sqSize * 0.25 * t);
     if (!path) return nil;
 
     CGFloat a = gArrowAlpha;
@@ -868,10 +1080,39 @@ static void setupFloatingButton(void) {
     updateFloatBtn(nil);
 }
 
+static void clampFloatingControlsToScreen(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        CGRect sb = [UIScreen mainScreen].bounds;
+        if (gBtnWin) {
+            if (!CGRectEqualToRect(gBtnWin.frame, sb)) gBtnWin.frame = sb;
+            if (gFloatBtn && gFloatBtn.superview) {
+                CGRect cb = gFloatBtn.superview.bounds;
+                CGFloat hw = gFloatBtn.bounds.size.width * 0.5;
+                CGFloat hh = gFloatBtn.bounds.size.height * 0.5;
+                CGFloat nx = MIN(MAX(hw + 4.0, gFloatBtn.center.x), MAX(hw + 4.0, cb.size.width - hw - 4.0));
+                CGFloat ny = MIN(MAX(hh + 20.0, gFloatBtn.center.y), MAX(hh + 20.0, cb.size.height - hh - 20.0));
+                gFloatBtn.center = CGPointMake(nx, ny);
+            }
+        }
+        if (gDrawToolbarWin) {
+            if (!CGRectEqualToRect(gDrawToolbarWin.frame, sb)) gDrawToolbarWin.frame = sb;
+            if (gDrawToolbarView && gDrawToolbarView.superview) {
+                CGRect cb = gDrawToolbarView.superview.bounds;
+                CGFloat hw = gDrawToolbarView.bounds.size.width * 0.5;
+                CGFloat hh = gDrawToolbarView.bounds.size.height * 0.5;
+                CGFloat nx = MIN(MAX(hw + 8.0, gDrawToolbarView.center.x), MAX(hw + 8.0, cb.size.width - hw - 8.0));
+                CGFloat ny = MIN(MAX(hh + 24.0, gDrawToolbarView.center.y), MAX(hh + 24.0, cb.size.height - hh - 24.0));
+                gDrawToolbarView.center = CGPointMake(nx, ny);
+            }
+        }
+    });
+}
+
 %hook UIWindow
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     if (self == gBtnWin) {
-        CGPoint btnPoint = [gFloatBtn convertPoint:point fromView:self.rootViewController.view];
+        if (!gFloatBtn || gBtnWin.hidden) return nil;
+        CGPoint btnPoint = [gFloatBtn convertPoint:point fromView:self];
         if ([gFloatBtn pointInside:btnPoint withEvent:event]) {
             return gFloatBtn;
         }
@@ -879,7 +1120,7 @@ static void setupFloatingButton(void) {
     }
     if (self == gDrawToolbarWin) {
         if (!gDrawToolbarView || gDrawToolbarWin.hidden) return nil;
-        CGPoint tbPoint = [gDrawToolbarView convertPoint:point fromView:self.rootViewController.view];
+        CGPoint tbPoint = [gDrawToolbarView convertPoint:point fromView:self];
         if ([gDrawToolbarView pointInside:tbPoint withEvent:event]) {
             return [gDrawToolbarView hitTest:tbPoint withEvent:event] ?: gDrawToolbarView;
         }
@@ -1387,12 +1628,14 @@ static void clampGeloToActiveRange(void) {
         NSString *assistStr = (gAssistSide == 1) ? @"White" :
                               (gAssistSide == 2) ? @"Black" :
                               (gAssistSide == 3) ? @"Both" : @"Auto";
-        NSString *sub = [NSString stringWithFormat:@"%@ · Depth %ld · %@ · %@ (%@)",
+        NSString *pieceStr = (gAssistPiece > 0) ? [NSString stringWithFormat:@" · %@", assistPieceName(gAssistPiece)] : @"";
+        NSString *sub = [NSString stringWithFormat:@"%@ · Depth %ld · %@ · %@ (%@)%@",
             gEnabled ? @"Active" : @"Paused",
             (long)eloToDepth(gElo),
             gUseMaia ? @"Maia" : @"Stockfish",
             assistStr,
-            gMyColor == 0 ? @"W" : (gMyColor == 1 ? @"B" : @"—")];
+            gMyColor == 0 ? @"W" : (gMyColor == 1 ? @"B" : @"—"),
+            pieceStr];
         UILabel *subLbl = [self lbl:sub size:13 weight:UIFontWeightSemibold color:[UIColor colorWithWhite:0.75 alpha:1]];
         [_stack addArrangedSubview:subLbl];
         [_stack setCustomSpacing:12 afterView:hdr];
@@ -1429,6 +1672,36 @@ static void clampGeloToActiveRange(void) {
         [self styleSeg:assistSeg];
         [assistSeg addTarget:self action:@selector(assistSeg:) forControlEvents:UIControlEventValueChanged];
 
+        UIStackView *pieceRow = [[UIStackView alloc] init];
+        pieceRow.axis = UILayoutConstraintAxisHorizontal;
+        pieceRow.distribution = UIStackViewDistributionFillEqually;
+        pieceRow.spacing = 6;
+        for (NSInteger pIdx = 0; pIdx <= 6; pIdx++) {
+            UIButton *pb = [UIButton buttonWithType:UIButtonTypeSystem];
+            pb.tag = pIdx;
+            BOOL sel = (gAssistPiece == pIdx);
+            pb.backgroundColor = sel ? CH_ACCENT : [UIColor colorWithWhite:1 alpha:0.1];
+            pb.tintColor = UIColor.whiteColor;
+            pb.layer.cornerRadius = 8;
+            if (pIdx == 0) {
+                [pb setTitle:@"All" forState:UIControlStateNormal];
+                [pb setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+                pb.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+            } else {
+                UIImage *pImg = chPieceVectorIcon(pIdx, 18);
+                if (pImg) [pb setImage:pImg forState:UIControlStateNormal];
+            }
+            [pb.heightAnchor constraintEqualToConstant:34].active = YES;
+            [pb addTarget:self action:@selector(assistPieceTap:) forControlEvents:UIControlEventTouchUpInside];
+            [pieceRow addArrangedSubview:pb];
+        }
+        UIStackView *pieceWrap = [[UIStackView alloc] initWithArrangedSubviews:@[
+            [self lbl:@"Assist Piece" size:15 weight:UIFontWeightMedium color:UIColor.whiteColor],
+            pieceRow
+        ]];
+        pieceWrap.axis = UILayoutConstraintAxisVertical;
+        pieceWrap.spacing = 8;
+
         _eloValue = [self lbl:[NSString stringWithFormat:@"%ld", (long)gElo]
                          size:16 weight:UIFontWeightSemibold color:CH_ACCENT];
         _eloWarnIcon = [[UIImageView alloc] initWithImage:chSymbol(@"exclamationmark.triangle.fill", 13, UIImageSymbolWeightSemibold)];
@@ -1459,6 +1732,7 @@ static void clampGeloToActiveRange(void) {
         UIStackView *eloCol = [[UIStackView alloc] initWithArrangedSubviews:@[
             [self rowTitle:@"Engine" control:engSeg], [self sep],
             [self rowTitle:@"Assist Side" control:assistSeg], [self sep],
+            pieceWrap, [self sep],
             eloHdr, [self sliderRow:elo], _eloTier]];
         eloCol.axis = UILayoutConstraintAxisVertical; eloCol.spacing = 8;
         [_stack addArrangedSubview:[self group:eloCol]];
@@ -1565,9 +1839,12 @@ static void clampGeloToActiveRange(void) {
         [_stack addArrangedSubview:[self bigBtn:(gEnabled ? @"Pause Assistant" : @"Enable Assistant")
                                           color:(gEnabled ? [UIColor systemRedColor] : CH_ACCENT)
                                             sel:@selector(enableTap)]];
-        UIButton *prefBtn = [self smallBtn:@"Ban-Safe Preset" icon:@"checkmark.shield.fill" sel:@selector(preferredTap)];
-        prefBtn.backgroundColor = [CH_ACCENT colorWithAlphaComponent:0.25];
-        [_stack addArrangedSubview:prefBtn];
+        UIStackView *quickRow = [[UIStackView alloc] initWithArrangedSubviews:@[
+            [self smallBtn:@"Ban-Safe Preset" icon:@"checkmark.shield.fill" sel:@selector(preferredTap)],
+            [self smallBtn:(gDrawMode ? @"Exit Draw Mode" : @"Draw Lines") icon:@"pencil.tip" sel:@selector(drawLinesTap)]]];
+        quickRow.axis = UILayoutConstraintAxisHorizontal; quickRow.distribution = UIStackViewDistributionFillEqually; quickRow.spacing = 10;
+        ((UIButton *)quickRow.arrangedSubviews.firstObject).backgroundColor = [CH_ACCENT colorWithAlphaComponent:0.25];
+        [_stack addArrangedSubview:quickRow];
         UIStackView *copyRow = [[UIStackView alloc] initWithArrangedSubviews:@[
             [self smallBtn:@"Copy FEN" icon:@"doc.on.doc" sel:@selector(copyFenTap)],
             [self smallBtn:@"Copy PGN" icon:@"doc.text" sel:@selector(pgnTap)]]];
@@ -1656,12 +1933,41 @@ static void clampGeloToActiveRange(void) {
         showQualityToast(@"Draw Mode On", CH_ACCENT, @"pencil.tip");
     }
 }
+- (void)drawLinesTap {
+    BOOL next = !gDrawMode;
+    setDrawModeEnabled(next);
+    if (next) {
+        [self animateOut];
+        showQualityToast(@"Draw Mode On", CH_ACCENT, @"pencil.tip");
+    } else {
+        [self populate];
+    }
+}
+- (void)assistPieceTap:(UIButton *)btn {
+    gAssistPiece = btn.tag;
+    savePrefs();
+    clearArrow();
+    invalidatePositionCache();
+    [self populate];
+    if (gEnabled && gActiveFen.length) {
+        int stm = fenSideToMove(gActiveFen);
+        if (stm >= 0 && shouldAssistSide(stm)) {
+            dispatch_async(dispatch_get_main_queue(), ^{ fetchMove(gActiveFen); });
+        }
+    }
+}
 - (void)assistSeg:(UISegmentedControl *)s {
     gAssistSide = s.selectedSegmentIndex;
     savePrefs();
     clearArrow();
     invalidatePositionCache();
     [self populate];
+    if (gEnabled && gActiveFen.length) {
+        int stm = fenSideToMove(gActiveFen);
+        if (stm >= 0 && shouldAssistSide(stm)) {
+            dispatch_async(dispatch_get_main_queue(), ^{ fetchMove(gActiveFen); });
+        }
+    }
 }
 - (void)engSeg:(UISegmentedControl *)s {
     gUseMaia = (s.selectedSegmentIndex == 1);
@@ -1986,28 +2292,221 @@ static void updateEvalBar(void) {
     gEvalBarText = [txt copy];
 }
 
+static void parseFenToLocalBoard(NSString *fen, char outBoard[64]) {
+    memset(outBoard, ' ', 64);
+    if (!fen.length) return;
+    NSString *placement = [[fen componentsSeparatedByString:@" "] firstObject];
+    int sq = 56;
+    for (NSUInteger i = 0; i < placement.length; i++) {
+        unichar c = [placement characterAtIndex:i];
+        if (c == '/') { sq -= 16; }
+        else if (c >= '1' && c <= '8') { sq += (c - '0'); }
+        else { if (sq >= 0 && sq < 64) outBoard[sq] = (char)c; sq++; }
+    }
+}
+
+static int detectFlippedViaCoordinateLabels(UIView *board) {
+    if (!board || CGRectIsEmpty(board.bounds)) return -1;
+    CGRect bBounds = board.bounds;
+    CGFloat w = bBounds.size.width, h = bBounds.size.height;
+    if (w < 40 || h < 40) return -1;
+
+    NSMutableArray<UIView *> *roots = [NSMutableArray arrayWithObject:board];
+    if (board.superview) [roots addObject:board.superview];
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithArray:roots];
+    int visited = 0;
+    while (queue.count && visited < 180) {
+        UIView *v = [queue firstObject];
+        [queue removeObjectAtIndex:0];
+        visited++;
+        if (v.hidden || v.alpha < 0.05) continue;
+        if ([v isKindOfClass:[UILabel class]]) {
+            NSString *txt = [[(UILabel *)v text] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (txt.length == 1) {
+                CGRect r = [v convertRect:v.bounds toView:board];
+                CGFloat cx = CGRectGetMidX(r), cy = CGRectGetMidY(r);
+                if (cx >= -24 && cx <= w + 24 && cy >= -24 && cy <= h + 24) {
+                    if ([txt isEqualToString:@"1"]) {
+                        if (cy < h * 0.35) return 1;
+                        if (cy > h * 0.65) return 0;
+                    } else if ([txt isEqualToString:@"8"]) {
+                        if (cy > h * 0.65) return 1;
+                        if (cy < h * 0.35) return 0;
+                    } else if ([txt isEqualToString:@"h"]) {
+                        if (cx < w * 0.35) return 1;
+                        if (cx > w * 0.65) return 0;
+                    } else if ([txt isEqualToString:@"a"]) {
+                        if (cx > w * 0.65) return 1;
+                        if (cx < w * 0.35) return 0;
+                    }
+                }
+            }
+        }
+        for (UIView *sub in v.subviews) {
+            if (queue.count < 180) [queue addObject:sub];
+        }
+    }
+    return -1;
+}
+
+static int detectFlippedViaPieceLayout(UIView *board, NSString *fen) {
+    if (!board || !fen.length || CGRectIsEmpty(board.bounds)) return -1;
+    CGFloat w = board.bounds.size.width, h = board.bounds.size.height;
+    if (w < 40 || h < 40) return -1;
+    CGFloat sqW = w / 8.0, sqH = h / 8.0;
+
+    char refBoard[64];
+    parseFenToLocalBoard(fen, refBoard);
+
+    int normMatch = 0, flipMatch = 0, sampled = 0;
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:board];
+    int visited = 0;
+    while (queue.count && visited < 220) {
+        UIView *v = [queue firstObject];
+        [queue removeObjectAtIndex:0];
+        visited++;
+        if (v != board && (v.hidden || v.alpha < 0.2)) continue;
+
+        BOOL checked = NO;
+        NSString *clsName = NSStringFromClass([v class]);
+        if ([clsName containsString:@"PieceView"]) {
+            const void *pvp = (__bridge const void *)v;
+            size_t pvAlloc = malloc_size(pvp);
+            if (pvAlloc > 0) {
+                const uint8_t *pb = (const uint8_t *)pvp;
+                Ivar pieceIv = class_getInstanceVariable([v class], "piece");
+                ptrdiff_t pieceOff = pieceIv ? ivar_getOffset(pieceIv) : 512;
+                if (pieceOff >= 0 && (size_t)(pieceOff + 17) <= pvAlloc) {
+                    uint8_t color = *(pb + pieceOff + 0);
+                    uint8_t type  = *(pb + pieceOff + 16);
+                    if ((color == 1 || color == 2) && type >= 1 && type <= 6) {
+                        static const char kLetters[] = "PNBRQK";
+                        char expected = kLetters[type - 1];
+                        if (color == 2) expected = (char)(expected + 32);
+                        CGRect f = [v convertRect:v.bounds toView:board];
+                        int col = (int)floor(CGRectGetMidX(f) / sqW);
+                        int row = (int)floor(CGRectGetMidY(f) / sqH);
+                        if (col >= 0 && col < 8 && row >= 0 && row < 8) {
+                            int sqNorm = (7 - row) * 8 + col;
+                            int sqFlip = row * 8 + (7 - col);
+                            if (refBoard[sqNorm] == expected) normMatch++;
+                            if (refBoard[sqFlip] == expected) flipMatch++;
+                            sampled++;
+                            checked = YES;
+                        }
+                    }
+                }
+            }
+        }
+        if (!checked) {
+            NSString *al = nil;
+            @try { al = v.accessibilityLabel; } @catch (NSException *e) {}
+            if (al.length >= 7 && ([al hasPrefix:@"White "] || [al hasPrefix:@"Black "])) {
+                BOOL isW = [al hasPrefix:@"White "];
+                char pc = 0;
+                if ([al containsString:@"Pawn"]) pc = 'P';
+                else if ([al containsString:@"Knight"]) pc = 'N';
+                else if ([al containsString:@"Bishop"]) pc = 'B';
+                else if ([al containsString:@"Rook"]) pc = 'R';
+                else if ([al containsString:@"Queen"]) pc = 'Q';
+                else if ([al containsString:@"King"]) pc = 'K';
+                if (pc) {
+                    if (!isW) pc = (char)(pc + 32);
+                    CGRect f = [v convertRect:v.bounds toView:board];
+                    int col = (int)floor(CGRectGetMidX(f) / sqW);
+                    int row = (int)floor(CGRectGetMidY(f) / sqH);
+                    if (col >= 0 && col < 8 && row >= 0 && row < 8) {
+                        int sqNorm = (7 - row) * 8 + col;
+                        int sqFlip = row * 8 + (7 - col);
+                        if (refBoard[sqNorm] == pc) normMatch++;
+                        if (refBoard[sqFlip] == pc) flipMatch++;
+                        sampled++;
+                    }
+                }
+            }
+        }
+        for (UIView *sub in v.subviews) {
+            if (queue.count < 220) [queue addObject:sub];
+        }
+    }
+    if (sampled >= 2) {
+        if (flipMatch > normMatch + 1) return 1;
+        if (normMatch > flipMatch + 1) return 0;
+    }
+    return -1;
+}
+
+static int detectFlippedObjC(id obj) {
+    if (!obj) return -1;
+    NSArray *sels = @[@"isFlipped", @"flipped", @"isBoardFlipped", @"boardFlipped", @"isBlackAtBottom", @"blackAtBottom"];
+    for (NSString *sn in sels) {
+        SEL flipSel = NSSelectorFromString(sn);
+        if ([obj respondsToSelector:flipSel]) {
+            typedef BOOL (*BoolGetter)(id, SEL);
+            return ((BoolGetter)objc_msgSend)(obj, flipSel) ? 1 : 0;
+        }
+    }
+    const void *ptr = (__bridge const void *)obj;
+    size_t alloc = malloc_size(ptr);
+    if (alloc > 0) {
+        const char *ivarNames[] = {"_flipped", "isFlipped", "flipped", "_isFlipped", "boardFlipped"};
+        for (int i = 0; i < 5; i++) {
+            Ivar ivar = class_getInstanceVariable([obj class], ivarNames[i]);
+            if (!ivar) continue;
+            ptrdiff_t offset = ivar_getOffset(ivar);
+            if (offset >= 0 && (size_t)offset < alloc) {
+                return (*((const uint8_t *)ptr + offset) & 1) ? 1 : 0;
+            }
+        }
+    }
+    return -1;
+}
+
 static BOOL detectBoardFlipped(UIView *board) {
     if (gForcedFlip >= 0) return gForcedFlip ? YES : NO;
     if (!board) return NO;
     @try {
-        NSArray *sels = @[@"isFlipped", @"flipped", @"isBoardFlipped", @"boardFlipped"];
-        for (NSString *sn in sels) {
-            SEL flipSel = NSSelectorFromString(sn);
-            if ([board respondsToSelector:flipSel]) {
-                typedef BOOL (*BoolGetter)(id, SEL);
-                return ((BoolGetter)objc_msgSend)(board, flipSel) ? YES : NO;
-            }
+        int r = detectFlippedObjC(board);
+        if (r >= 0) return r ? YES : NO;
+
+        if (gBoardView && gBoardView != board) {
+            r = detectFlippedObjC(gBoardView);
+            if (r >= 0) return r ? YES : NO;
         }
-        const void *ptr = (__bridge const void *)board;
-        size_t alloc = malloc_size(ptr);
-        const char *ivarNames[] = {"_flipped", "isFlipped", "flipped", "_isFlipped", "boardFlipped"};
-        for (int i = 0; i < 5; i++) {
-            Ivar ivar = class_getInstanceVariable([board class], ivarNames[i]);
-            if (!ivar) continue;
-            ptrdiff_t offset = ivar_getOffset(ivar);
-            if (offset >= 0 && (size_t)offset < alloc) {
-                return (*((const uint8_t *)ptr + offset) & 1) ? YES : NO;
+
+        UIView *anc = board.superview;
+        for (int i = 0; i < 3 && anc; i++) {
+            r = detectFlippedObjC(anc);
+            if (r >= 0) return r ? YES : NO;
+            anc = anc.superview;
+        }
+
+        UIResponder *resp = [board nextResponder];
+        NSArray *subProps = @[@"viewModel", @"gameController", @"chessGameController", @"boardOwner", @"presenter", @"interactor"];
+        for (int d = 0; d < 10 && resp; d++) {
+            r = detectFlippedObjC(resp);
+            if (r >= 0) return r ? YES : NO;
+            for (NSString *sp in subProps) {
+                SEL ps = NSSelectorFromString(sp);
+                if ([resp respondsToSelector:ps]) {
+                    id sub = ((id (*)(id, SEL))objc_msgSend)(resp, ps);
+                    r = detectFlippedObjC(sub);
+                    if (r >= 0) return r ? YES : NO;
+                }
             }
+            resp = [resp nextResponder];
+        }
+
+        int lblFlip = detectFlippedViaCoordinateLabels(board);
+        if (lblFlip >= 0) return lblFlip ? YES : NO;
+
+        int pieceFlip = detectFlippedViaPieceLayout(board, gActiveFen);
+        if (pieceFlip >= 0) return pieceFlip ? YES : NO;
+
+        // Check if piecesOverlayView itself has a 180-degree rotation transform while board does not
+        for (UIView *sub in board.subviews) {
+            CGAffineTransform t = sub.transform;
+            if (t.a < -0.5 && t.d < -0.5) return YES;
         }
     } @catch (NSException *e) {
         dbg([NSString stringWithFormat:@"flip detect err: %@", e.reason]);
@@ -2107,9 +2606,8 @@ static void renderUserDrawingsOnBoard(UIView *board, BOOL force) {
         int toSq = [arr[@"to"] intValue];
         NSInteger cIdx = [arr[@"color"] integerValue];
         if (fromSq < 0 || fromSq > 63 || toSq < 0 || toSq > 63 || fromSq == toSq) continue;
-        CGPoint p1 = squareToPoint(fromSq, bounds, flipped);
-        CGPoint p2 = squareToPoint(toSq, bounds, flipped);
-        UIBezierPath *path = arrowPath(p1, p2, sqSize * 0.42, sqSize * 0.60, sqSize * 0.22);
+        UIBezierPath *path = buildMoveArrowPath(fromSq, toSq, bounds, flipped,
+                                                sqSize * 0.42, sqSize * 0.60, sqSize * 0.22);
         if (!path) continue;
         UIColor *col = drawPaletteColor(cIdx);
         CAShapeLayer *sl = [CAShapeLayer layer];
@@ -2166,9 +2664,8 @@ static void renderUserDrawingsOnBoard(UIView *board, BOOL force) {
     }
     BOOL flipped = detectBoardFlipped(self.superview);
     CGFloat sqSize = self.bounds.size.width / 8.0;
-    CGPoint p1 = squareToPoint(_dragStartSq, self.bounds, flipped);
-    CGPoint p2 = squareToPoint(_dragCurSq, self.bounds, flipped);
-    UIBezierPath *path = arrowPath(p1, p2, sqSize * 0.42, sqSize * 0.60, sqSize * 0.22);
+    UIBezierPath *path = buildMoveArrowPath(_dragStartSq, _dragCurSq, self.bounds, flipped,
+                                            sqSize * 0.42, sqSize * 0.60, sqSize * 0.22);
     _previewLayer.path = path ? path.CGPath : nil;
     _previewLayer.fillColor = [drawPaletteColor(gDrawColorIdx) colorWithAlphaComponent:0.65].CGColor;
     _previewLayer.strokeColor = [UIColor colorWithWhite:0.08 alpha:0.35].CGColor;
@@ -2433,6 +2930,13 @@ static void setDrawModeEnabled(BOOL enabled) {
     gDrawMode = enabled;
     ensureDrawToolbarVisible(enabled);
     UIView *b = gDrawBoard ?: gBoardView;
+    if (!b && enabled) {
+        for (UIWindow *win in [UIApplication sharedApplication].windows) {
+            if (win == gBtnWin || win == gMenuWin || win == gDrawToolbarWin || win.hidden) continue;
+            UIView *found = findBoardArea(win, 0);
+            if (found) { gBoardView = found; gDrawBoard = found; b = found; break; }
+        }
+    }
     if (b) syncDrawOverlayOnBoard(b);
 }
 
@@ -3067,12 +3571,38 @@ static void fetchMove(NSString *fen) {
     UIView *drawBoard = gDrawBoard ?: gBoardView;
     BOOL stmWhite = ([fen rangeOfString:@" w "].location != NSNotFound);
 
+    char pieceFilter = assistPieceChar();
+    NSString *searchMovesStr = nil;
+    if (pieceFilter) {
+        char localBd[64];
+        parseFenToLocalBoard(fen, localBd);
+        char legalBuf[256 * 6];
+        int legalN = StockfishLegalMoves([fen UTF8String], legalBuf, 256);
+        NSMutableArray<NSString *> *filtered = [NSMutableArray array];
+        for (int i = 0; i < legalN; i++) {
+            NSString *m = [NSString stringWithFormat:@"%s", legalBuf + i * 6];
+            int fSq = 0, tSq = 0;
+            if (!parseMoveUCI(m, &fSq, &tSq)) continue;
+            char pc = localBd[fSq];
+            char up = (pc >= 'a' && pc <= 'z') ? (char)(pc - 32) : pc;
+            if (up == pieceFilter) [filtered addObject:m];
+        }
+        if (filtered.count == 0) {
+            gFetching = NO;
+            clearArrow();
+            updateFloatBtn(@"—");
+            dbg([NSString stringWithFormat:@"no legal %@ moves", assistPieceName(gAssistPiece)]);
+            return;
+        }
+        searchMovesStr = [filtered componentsJoinedByString:@" "];
+    }
+
     if (gUseMaia) ensureMaiaLoaded();
     if (gUseMaia && MaiaAvailable()) {
         dbg([NSString stringWithFormat:@"maia elo%ld: %@", (long)gElo,
              [fen substringToIndex:MIN(fen.length, 45)]]);
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            MaiaGo([fen UTF8String], (int)gElo, (int)gElo, ^(MaiaResult r) {
+            MaiaGoFiltered([fen UTF8String], (int)gElo, (int)gElo, pieceFilter, ^(MaiaResult r) {
                 NSString *bm = r.ok ? [NSString stringWithUTF8String:r.move] : nil;
                 double rawWhite = r.whiteEval;
                 NSMutableArray *extras = [NSMutableArray array];
@@ -3133,8 +3663,9 @@ static void fetchMove(NSString *fen) {
     if (gElo < 1600) multipv = MAX(multipv, 8);
     else if (gElo < 2000) multipv = MAX(multipv, 4);
     NSInteger reqElo = gElo;
-    EngineGo([fen UTF8String], (int)depth, (int)reqElo, multipv,
-             ^(const EngineLine *lines, int count) {
+    EngineGoSearchMoves([fen UTF8String], (int)depth, (int)reqElo, multipv,
+                        searchMovesStr ? [searchMovesStr UTF8String] : NULL,
+                        ^(const EngineLine *lines, int count) {
 
         int pick = 0;
         if (count > 0) {
@@ -3362,6 +3893,7 @@ static BOOL drivePuzzle(UIView *board);
 
 static void enginePollTick(void) {
     if (!gBtnWin) setupFloatingButton();
+    clampFloatingControlsToScreen();
 
     if (!gEnabled) {
         if (gHasEval || gArrowLayers.count || gEvalBarLayers.count) {
@@ -3377,6 +3909,14 @@ static void enginePollTick(void) {
         }
     }
 
+    if (gDrawMode && (!(gDrawBoard && isBoardOnScreen(gDrawBoard)) && !(gBoardView && isBoardOnScreen(gBoardView)))) {
+        for (UIWindow *win in [UIApplication sharedApplication].windows) {
+            if (win == gBtnWin || win == gMenuWin || win == gDrawToolbarWin || win.hidden) continue;
+            UIView *found = findBoardArea(win, 0);
+            if (found) { gBoardView = found; gDrawBoard = found; break; }
+        }
+    }
+
     if ((gHasEval || gStalemateLayers.count || gUserDrawLayers.count) &&
         !(gBotBoard  && isBoardOnScreen(gBotBoard)) &&
         !(gDrawBoard && isBoardOnScreen(gDrawBoard))) {
@@ -3388,6 +3928,10 @@ static void enginePollTick(void) {
             [gUserDrawLayers removeAllObjects];
             gUserDrawBoard = nil;
         }
+        if (!gDrawMode) {
+            [gUserArrows removeAllObjects];
+            [gUserHighlights removeAllObjects];
+        }
         updateFloatBtn(nil);
         gHasEval = NO;
         gBarHave = NO;
@@ -3397,6 +3941,7 @@ static void enginePollTick(void) {
         gLastBotPlacement = nil;
         gOnlineGame = nil;
         gActiveFen = nil;
+        gForcedFlip = -1;
         resetAccuracy();
     }
 
@@ -3577,11 +4122,15 @@ static void enginePollTick(void) {
                 dbg([NSString stringWithFormat:@"ENGINE no FEN method works: %@", e.reason]);
             }
             gEngineCtrl = nil;
+            if (gDrawBoard || gBoardView) refreshBoardOverlays(gDrawBoard ?: gBoardView, gActiveFen);
             return;
         }
     }
 
-    if (!fen) return;
+    if (!fen) {
+        if (gDrawBoard || gBoardView) refreshBoardOverlays(gDrawBoard ?: gBoardView, gActiveFen);
+        return;
+    }
 
     if (!gBoardView || ![(UIView *)gBoardView window]) {
         for (UIWindow *win in [UIApplication sharedApplication].windows) {
@@ -3720,6 +4269,10 @@ static NSString *buildBotFEN(UIView *board, int *outUserColor) {
     double wAvg = wN ? wSum / wN : 0.0;
     double bAvg = bN ? bSum / bN : 7.0;
     BOOL flipped = (wAvg < bAvg);
+    int lblFlip = detectFlippedViaCoordinateLabels(board);
+    if (lblFlip >= 0) flipped = lblFlip ? YES : NO;
+    int objFlip = detectFlippedObjC(board);
+    if (objFlip >= 0) flipped = objFlip ? YES : NO;
     Ivar flipIv = class_getInstanceVariable([board class], "isFlipped");
     if (flipIv) {
         const uint8_t *bb = (const uint8_t *)(__bridge const void *)board;
@@ -3855,7 +4408,10 @@ static BOOL processBotBoard(UIView *board) {
     gDrawBoard = board;
     int userColor = 0;
     NSString *fen = buildBotFEN(board, &userColor);
-    if (!fen) return YES;
+    if (!fen) {
+        if (gActiveFen.length) refreshBoardOverlays(board, gActiveFen);
+        return YES;
+    }
 
     setMyColor(userColor, @"processBotBoard");
     gActiveFen = [fen copy];
@@ -4037,6 +4593,9 @@ static void hook_layoutSubviews(id self, SEL _cmd) {
     if (!isBoardOnScreen(boardSelf)) return;
 
     gBoardView = boardSelf;
+    if (boardSelf != gBotBoard && !(gBotBoard && isBoardOnScreen(gBotBoard))) {
+        gForcedFlip = -1;
+    }
 
     refreshBoardOverlays(gDrawBoard ?: boardSelf, gActiveFen);
 
@@ -4421,29 +4980,24 @@ static void installBoardHooks(void) {
         dbg([NSString stringWithFormat:@"HOOKED layoutSubviews on %@", name]);
     }
 
-    static BOOL sSwiftBoardHooked = NO;
-    if (!sSwiftBoardHooked) {
-        unsigned int scCount = 0;
-        Class *scClasses = objc_copyClassList(&scCount);
-        for (unsigned int i = 0; i < scCount; i++) {
-            NSString *scName = NSStringFromClass(scClasses[i]);
-
-            if ([scName containsString:@"SwiftChessBoard"] &&
-                ([scName containsString:@"BoardView"] || [scName hasSuffix:@"ChessBoard"])) {
-                if (gOrigLayouts[scName]) { sSwiftBoardHooked = YES; continue; }
-                Method m = class_getInstanceMethod(scClasses[i], layoutSel);
-                if (!m || method_getImplementation(m) == (IMP)hook_layoutSubviews) continue;
-                OrigLayout orig = NULL;
-                MSHookMessageEx(scClasses[i], layoutSel, (IMP)hook_layoutSubviews, (IMP *)&orig);
-                if (orig && orig != hook_layoutSubviews) {
-                    gOrigLayouts[scName] = [NSValue valueWithBytes:&orig objCType:@encode(OrigLayout)];
-                }
-                dbg([NSString stringWithFormat:@"HOOKED layoutSubviews on %@ (SwiftBoard)", scName]);
-                sSwiftBoardHooked = YES;
+    unsigned int scCount = 0;
+    Class *scClasses = objc_copyClassList(&scCount);
+    for (unsigned int i = 0; i < scCount; i++) {
+        NSString *scName = NSStringFromClass(scClasses[i]);
+        if ([scName containsString:@"SwiftChessBoard"] &&
+            ([scName containsString:@"BoardView"] || [scName hasSuffix:@"ChessBoard"])) {
+            if (gOrigLayouts[scName]) continue;
+            Method m = class_getInstanceMethod(scClasses[i], layoutSel);
+            if (!m || method_getImplementation(m) == (IMP)hook_layoutSubviews) continue;
+            OrigLayout orig = NULL;
+            MSHookMessageEx(scClasses[i], layoutSel, (IMP)hook_layoutSubviews, (IMP *)&orig);
+            if (orig && orig != hook_layoutSubviews) {
+                gOrigLayouts[scName] = [NSValue valueWithBytes:&orig objCType:@encode(OrigLayout)];
             }
+            dbg([NSString stringWithFormat:@"HOOKED layoutSubviews on %@ (SwiftBoard)", scName]);
         }
-        free(scClasses);
     }
+    free(scClasses);
 
     static BOOL sSwiftFenHooked = NO;
     if (!sSwiftFenHooked) {
@@ -4584,6 +5138,18 @@ static void installBoardHooks(void) {
                    dispatch_get_main_queue(), ^{
         installBoardHooks();
     });
+
+    [[NSNotificationCenter defaultCenter] addObserverForName:UIDeviceOrientationDidChangeNotification
+                                                      object:nil
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(NSNotification *note) {
+        clampFloatingControlsToScreen();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            clampFloatingControlsToScreen();
+            UIView *b = gDrawBoard ?: gBoardView ?: gBotBoard;
+            if (b) refreshBoardOverlays(b, gActiveFen);
+        });
+    }];
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
