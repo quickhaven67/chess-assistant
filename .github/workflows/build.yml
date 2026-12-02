@@ -11,28 +11,48 @@ permissions:
 jobs:
   build:
     runs-on: macos-latest
+    timeout-minutes: 25
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Install build tools
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          brew install ldid dpkg xz zstd
+
+      - name: Cache Stockfish static lib
+        id: sf-cache
+        uses: actions/cache@v4
+        with:
+          path: sf/src
+          key: stockfish-sf18-ios-arm64-v1
+
       - name: Clone Stockfish 18 + fetch net
+        if: steps.sf-cache.outputs.cache-hit != 'true'
         run: |
           git clone --depth 1 --branch sf_18 https://github.com/official-stockfish/Stockfish.git sf
-          cd sf/src && make net && ls -la *.nnue
+          cd sf/src
+          make net
+          ls -la *.nnue
 
       - name: Cross-compile Stockfish for iOS arm64 -> libstockfish.a
+        if: steps.sf-cache.outputs.cache-hit != 'true'
         run: |
           cd sf/src
-          SDK=$(xcrun -sdk iphoneos --show-sdk-path)
-          CXX=$(xcrun -sdk iphoneos -f clang++)
-          FLAGS="-arch arm64 -isysroot $SDK -miphoneos-version-min=15.0 \
-                 -std=c++17 -O3 -DNDEBUG -fno-exceptions \
-                 -DUSE_PTHREADS -DIS_64BIT -DUSE_POPCNT -DUSE_NEON=8 \
-                 -I. -w"
-          set -e
-          for f in $(find . -name '*.cpp' ! -path './universal/*'); do
-            $CXX $FLAGS -c "$f" -o "$f.o"
-          done
+          export SF_SDK="$(xcrun -sdk iphoneos --show-sdk-path)"
+          export SF_CXX="$(xcrun -sdk iphoneos -f clang++)"
+          export SF_FLAGS="-arch arm64 -isysroot $SF_SDK -miphoneos-version-min=15.0 -std=c++17 -O3 -DNDEBUG -fno-exceptions -DUSE_PTHREADS -DIS_64BIT -DUSE_POPCNT -DUSE_NEON=8 -I. -w"
+          NCPU=$(sysctl -n hw.ncpu)
+          echo "Compiling Stockfish with $NCPU parallel jobs using SDK: $SF_SDK"
+          find . -name '*.cpp' ! -path './universal/*' -print0 | \
+            xargs -0 -n 1 -P "$NCPU" sh -c '
+              set -e
+              echo "  CC $1"
+              "$SF_CXX" $SF_FLAGS -c "$1" -o "$1.o"
+            ' _
           ar rcs libstockfish.a $(find . -name '*.cpp.o' ! -name 'main.cpp.o')
           echo "libstockfish.a: $(du -h libstockfish.a | cut -f1)"
 
@@ -41,25 +61,47 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p "layout/Library/Application Support/Chess"
-          gh release download maia-model --repo "${{ github.repository }}" --pattern "maia3_5m.mlpackage.zip" --output model.zip
-          unzip -q model.zip -d "layout/Library/Application Support/Chess"
-          chmod -R a+rX "layout/Library/Application Support/Chess"
-          find "layout/Library/Application Support/Chess" -maxdepth 2 -print
-          MP="layout/Library/Application Support/Chess/maia3_5m.mlpackage"
-          cp "$MP/Manifest.json" maia_mfst.json
-          cp "$MP/Data/com.apple.CoreML/model.mlmodel" maia_model.bin
-          cp "$MP/Data/com.apple.CoreML/weights/weight.bin" maia_wghts.bin
-          ls -la maia_mfst.json maia_model.bin maia_wghts.bin
+          if gh release download maia-model --repo "${{ github.repository }}" --pattern "maia3_5m.mlpackage.zip" --output model.zip 2>/dev/null || \
+             gh release download maia-model --repo "itzzace/chess-assistant" --pattern "maia3_5m.mlpackage.zip" --output model.zip 2>/dev/null; then
+            unzip -q model.zip -d "layout/Library/Application Support/Chess"
+            chmod -R a+rX "layout/Library/Application Support/Chess"
+            MP="layout/Library/Application Support/Chess/maia3_5m.mlpackage"
+            cp "$MP/Manifest.json" maia_mfst.json
+            cp "$MP/Data/com.apple.CoreML/model.mlmodel" maia_model.bin
+            cp "$MP/Data/com.apple.CoreML/weights/weight.bin" maia_wghts.bin
+            rm -f model.zip
+            ls -la maia_mfst.json maia_model.bin maia_wghts.bin
+          else
+            echo "::warning::maia3_5m.mlpackage.zip release not found; building with Stockfish 18 only."
+          fi
 
-      - name: Setup Theos
-        uses: beerpiss/theos-action@v1
+      - name: Cache Theos
+        id: theos-cache
+        uses: actions/cache@v4
         with:
-          cache: true
+          path: ${{ runner.temp }}/theos
+          key: theos-xcode-v1
+
+      - name: Setup Theos with Xcode iOS SDK
+        run: |
+          THEOS_DIR="${{ runner.temp }}/theos"
+          if [ ! -f "$THEOS_DIR/makefiles/common.mk" ]; then
+            rm -rf "$THEOS_DIR"
+            git clone --depth 1 --recursive --shallow-submodules https://github.com/theos/theos.git "$THEOS_DIR"
+          fi
+          mkdir -p "$THEOS_DIR/sdks"
+          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+          SDK_VER=$(xcrun --sdk iphoneos --show-sdk-version)
+          ln -sfn "$SDK_PATH" "$THEOS_DIR/sdks/iPhoneOS${SDK_VER}.sdk"
+          echo "Linked Xcode SDK: $SDK_PATH -> $THEOS_DIR/sdks/iPhoneOS${SDK_VER}.sdk"
+          ls -la "$THEOS_DIR/sdks"
 
       - name: Build .deb
-        run: make package FINALPACKAGE=1
         env:
-          THEOS: ${{ github.workspace }}/theos
+          THEOS: ${{ runner.temp }}/theos
+        run: |
+          make package FINALPACKAGE=1 messages=yes < /dev/null
+          ls -lh packages/*.deb
 
       - name: Publish .deb as release
         env:
@@ -67,9 +109,13 @@ jobs:
         run: |
           DEB=$(ls packages/*.deb | head -1)
           echo "built: $DEB"
-          gh release delete latest --yes --cleanup-tag || true
-          gh release create latest "$DEB" \
-            --title "Chess Assistant (rolling build)" \
-            --notes "Rolling dev build. Use the v2.5.2 release for the stable download." \
-            --prerelease
-          gh release upload v2.5.2 "$DEB" --clobber || true
+          if ! gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create latest "$DEB" \
+              --repo "${{ github.repository }}" \
+              --title "Chess Assistant (rolling build)" \
+              --notes "Rolling dev build." \
+              --prerelease
+          else
+            gh release upload latest "$DEB" --repo "${{ github.repository }}" --clobber
+          fi
+          gh release upload v2.5.2 "$DEB" --repo "${{ github.repository }}" --clobber || true

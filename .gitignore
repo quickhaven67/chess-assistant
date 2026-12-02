@@ -17,3 +17,6 @@ Chess-tweak-deb/
 Tweak.x.m
 sf/
 Stockfish/
+node_modules/
+dist/
+

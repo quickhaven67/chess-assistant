@@ -10,7 +10,10 @@ TWEAK_NAME = Chess
 Chess_FILES      = Tweak.xm engine.mm maia.mm
 Chess_FRAMEWORKS = UIKit Foundation QuartzCore CoreML
 Chess_LIBRARIES  = substrate
-Chess_CFLAGS     = -fobjc-arc -Wno-deprecated-declarations -Isf/src -std=c++17
+Chess_CFLAGS     = -fobjc-arc -Wno-deprecated-declarations -Isf/src
+Chess_OBJCFLAGS  = -fobjc-arc -Wno-deprecated-declarations -Isf/src
+Chess_CCFLAGS    = -fobjc-arc -Wno-deprecated-declarations -Isf/src -std=c++17
+Chess_OBJCCFLAGS = -fobjc-arc -Wno-deprecated-declarations -Isf/src -std=c++17
 Chess_LDFLAGS    = -Lsf/src -lstockfish -lc++
 
 # embed Maia model into the dylib (files staged at repo root by CI)
