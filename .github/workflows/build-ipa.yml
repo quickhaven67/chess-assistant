@@ -16,10 +16,14 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
-    runs-on: macos-latest
-    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -27,6 +31,14 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Install Linux IPA tools and ldid
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y binutils tar zip unzip curl
+          sudo curl -fsSL -o /usr/local/bin/ldid https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_linux_x86_64
+          sudo chmod +x /usr/local/bin/ldid
+          ldid -V || true
 
       - name: Download decrypted IPA
         run: |
@@ -44,7 +56,7 @@ jobs:
           unzip -qq chess.ipa -d _ver
           PLIST="$(find _ver/Payload -maxdepth 2 -name Info.plist | head -1)"
           [ -n "$PLIST" ] || { echo "::error::No Info.plist found inside IPA Payload"; exit 1; }
-          VER="$(plutil -extract CFBundleShortVersionString raw -o - "$PLIST" 2>/dev/null || echo unknown)"
+          VER="$(python3 -c 'import plistlib, sys; print(plistlib.load(open(sys.argv[1], "rb")).get("CFBundleShortVersionString", "unknown"))' "$PLIST" 2>/dev/null || echo unknown)"
           rm -rf _ver
           echo "CHESS_VER=$VER" >> "$GITHUB_ENV"
           echo "OUT=ChessAssistant_v2.5.2_Chess${VER}_${{ inputs.label }}.ipa" >> "$GITHUB_ENV"
@@ -63,11 +75,7 @@ jobs:
           ls -lh chess-assistant.deb
 
       - name: Install cyan
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
-          brew install ldid
           python -m pip install --upgrade pip
           python -m pip install --no-cache-dir https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip
           cyan --version || true

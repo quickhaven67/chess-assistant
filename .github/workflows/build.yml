@@ -8,27 +8,61 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: build-deb-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
-    runs-on: macos-latest
-    timeout-minutes: 25
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install build tools
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      - name: Install Linux build dependencies and ldid
         run: |
-          brew install ldid dpkg xz zstd
+          sudo apt-get update
+          sudo apt-get install -y build-essential fakeroot rsync curl perl zip unzip git libxml2 libtinfo6 dpkg xz-utils zstd
+          sudo update-alternatives --set fakeroot /usr/bin/fakeroot-sysv || true
+          sudo curl -fsSL -o /usr/local/bin/ldid https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_linux_x86_64
+          sudo chmod +x /usr/local/bin/ldid
+          ldid -V || true
+
+      - name: Cache Theos + Linux iOS Toolchain + SDK
+        id: theos-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/theos
+          key: theos-linux-ios-v1
+
+      - name: Setup Theos + iOS Toolchain + SDK
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          THEOS_DIR="${{ runner.temp }}/theos"
+          if [ ! -f "$THEOS_DIR/makefiles/common.mk" ]; then
+            rm -rf "$THEOS_DIR"
+            git clone --depth 1 --recursive --shallow-submodules https://github.com/theos/theos.git "$THEOS_DIR"
+          fi
+          if [ ! -x "$THEOS_DIR/toolchain/linux/iphone/bin/clang++" ]; then
+            mkdir -p "$THEOS_DIR/toolchain"
+            curl -fsSL https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz \
+              | tar -xJf - -C "$THEOS_DIR/toolchain/"
+          fi
+          if ! ls -d "$THEOS_DIR"/sdks/iPhoneOS*.sdk >/dev/null 2>&1; then
+            THEOS="$THEOS_DIR" "$THEOS_DIR/bin/install-sdk" latest
+          fi
+          test -x "$THEOS_DIR/toolchain/linux/iphone/bin/clang++"
+          "$THEOS_DIR/toolchain/linux/iphone/bin/clang++" --version
+          ls -la "$THEOS_DIR/sdks"
 
       - name: Cache Stockfish static lib
         id: sf-cache
         uses: actions/cache@v4
         with:
           path: sf/src
-          key: stockfish-sf18-ios-arm64-v1
+          key: stockfish-sf18-ios-arm64-linux-v1
 
       - name: Clone Stockfish 18 + fetch net
         if: steps.sf-cache.outputs.cache-hit != 'true'
@@ -42,18 +76,25 @@ jobs:
         if: steps.sf-cache.outputs.cache-hit != 'true'
         run: |
           cd sf/src
-          export SF_SDK="$(xcrun -sdk iphoneos --show-sdk-path)"
-          export SF_CXX="$(xcrun -sdk iphoneos -f clang++)"
-          export SF_FLAGS="-arch arm64 -isysroot $SF_SDK -miphoneos-version-min=15.0 -std=c++17 -O3 -DNDEBUG -fno-exceptions -DUSE_PTHREADS -DIS_64BIT -DUSE_POPCNT -DUSE_NEON=8 -I. -w"
-          NCPU=$(sysctl -n hw.ncpu)
-          echo "Compiling Stockfish with $NCPU parallel jobs using SDK: $SF_SDK"
+          THEOS_DIR="${{ runner.temp }}/theos"
+          TC_BIN="$THEOS_DIR/toolchain/linux/iphone/bin"
+          SDK_PATH=$(ls -d "$THEOS_DIR"/sdks/iPhoneOS*.sdk | sort -V | tail -n1)
+          export SF_CXX="$TC_BIN/clang++"
+          export SF_FLAGS="-target arm64-apple-ios15.0 -isysroot $SDK_PATH -std=c++17 -O3 -DNDEBUG -fno-exceptions -DUSE_PTHREADS -DIS_64BIT -DUSE_POPCNT -DUSE_NEON=8 -I. -w"
+          NCPU=$(nproc)
+          echo "Compiling Stockfish with $NCPU parallel jobs using SDK: $SDK_PATH"
           find . -name '*.cpp' ! -path './universal/*' -print0 | \
             xargs -0 -n 1 -P "$NCPU" sh -c '
               set -e
               echo "  CC $1"
               "$SF_CXX" $SF_FLAGS -c "$1" -o "$1.o"
             ' _
-          ar rcs libstockfish.a $(find . -name '*.cpp.o' ! -name 'main.cpp.o')
+          AR_BIN="$(command -v "$TC_BIN/llvm-ar" || command -v "$TC_BIN/ar" || command -v llvm-ar || command -v ar)"
+          "$AR_BIN" rcs libstockfish.a $(find . -name '*.cpp.o' ! -name 'main.cpp.o')
+          RANLIB_BIN="$(command -v "$TC_BIN/llvm-ranlib" || command -v "$TC_BIN/ranlib" || true)"
+          if [ -n "$RANLIB_BIN" ]; then
+            "$RANLIB_BIN" libstockfish.a
+          fi
           echo "libstockfish.a: $(du -h libstockfish.a | cut -f1)"
 
       - name: Fetch Maia CoreML model into layout
@@ -74,27 +115,6 @@ jobs:
           else
             echo "::warning::maia3_5m.mlpackage.zip release not found; building with Stockfish 18 only."
           fi
-
-      - name: Cache Theos
-        id: theos-cache
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/theos
-          key: theos-xcode-v1
-
-      - name: Setup Theos with Xcode iOS SDK
-        run: |
-          THEOS_DIR="${{ runner.temp }}/theos"
-          if [ ! -f "$THEOS_DIR/makefiles/common.mk" ]; then
-            rm -rf "$THEOS_DIR"
-            git clone --depth 1 --recursive --shallow-submodules https://github.com/theos/theos.git "$THEOS_DIR"
-          fi
-          mkdir -p "$THEOS_DIR/sdks"
-          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
-          SDK_VER=$(xcrun --sdk iphoneos --show-sdk-version)
-          ln -sfn "$SDK_PATH" "$THEOS_DIR/sdks/iPhoneOS${SDK_VER}.sdk"
-          echo "Linked Xcode SDK: $SDK_PATH -> $THEOS_DIR/sdks/iPhoneOS${SDK_VER}.sdk"
-          ls -la "$THEOS_DIR/sdks"
 
       - name: Build .deb
         env:
