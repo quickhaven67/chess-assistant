@@ -3,11 +3,13 @@
 #import <CoreML/CoreML.h>
 #import <dlfcn.h>
 #import <mach-o/getsect.h>
-#import <vector>
-#import <string>
-#import <unordered_map>
-#import <algorithm>
+#include <vector>
+#include <string>
+#include <unordered_map>
+#include <algorithm>
+#include <mutex>
 
+static std::mutex gMaiaMutex;
 static MLModel *gMaiaModel = nil;
 static std::vector<std::string> gMoves;
 static std::unordered_map<std::string, int> gMoveIdx;
@@ -42,6 +44,7 @@ static void buildMoveTables(void) {
 }
 
 static std::string mirrorUci(const std::string &u) {
+    if (u.size() < 4) return u;
     std::string m = u;
     m[1] = '0' + (9 - (u[1] - '0'));
     m[3] = '0' + (9 - (u[3] - '0'));
@@ -129,6 +132,8 @@ static MLMultiArray *scalarInt32(int v) {
 }
 
 extern "C" bool MaiaLoad(const char *mlpackagePath) {
+    if (!mlpackagePath || !*mlpackagePath) return false;
+    std::lock_guard<std::mutex> lk(gMaiaMutex);
     if (gMaiaModel) return true;
     buildMoveTables();
 
@@ -151,6 +156,7 @@ extern "C" bool MaiaLoad(const char *mlpackagePath) {
 }
 
 extern "C" bool MaiaAvailable(void) {
+    std::lock_guard<std::mutex> lk(gMaiaMutex);
     return gMaiaModel != nil;
 }
 
@@ -173,6 +179,7 @@ static bool MaiaLoadFromDir(NSString *dir) {
 // Reconstruct the mlpackage from sections embedded in our own dylib and load it
 // from the app's temp dir — works even when the app sandbox can't read /var/jb.
 extern "C" bool MaiaLoadEmbedded(void) {
+    std::lock_guard<std::mutex> lk(gMaiaMutex);
     if (gMaiaModel) return true;
     buildMoveTables();
 
@@ -202,22 +209,28 @@ extern "C" bool MaiaLoadEmbedded(void) {
                                contents:[NSData dataWithBytes:md length:mdLen] attributes:nil];
         ok = ok && [fm createFileAtPath:[weightsDir stringByAppendingPathComponent:@"weight.bin"]
                                contents:[NSData dataWithBytes:wg length:wLen] attributes:nil];
-        if (!ok) return false;
+        if (!ok) {
+            [fm removeItemAtPath:dir error:nil];
+            return false;
+        }
 
-        return MaiaLoadFromDir(dir);
+        bool loaded = MaiaLoadFromDir(dir);
+        [fm removeItemAtPath:dir error:nil];
+        return loaded;
     }
 }
 
 extern "C" void MaiaGo(const char *fen, int selfElo, int oppoElo, MaiaResultBlock done) {
-    MaiaResult res;
-    res.move[0] = '\0';
-    res.winPct = 0;
-    res.whiteEval = 0;
-    res.ok = false;
+    MaiaResult res = {};
+    if (!fen || !*fen) { if (done) done(res); return; }
 
-    if (!gMaiaModel) { if (done) done(res); return; }
+    MLModel *model = nil;
+    {
+        std::lock_guard<std::mutex> lk(gMaiaMutex);
+        model = gMaiaModel;
+    }
+    if (!model) { if (done) done(res); return; }
 
-    std::string fenStr(fen);
     int sideBlack = 0;
     {
         char b[64]; parseFenBoard(fen, b, &sideBlack);
@@ -243,7 +256,7 @@ extern "C" void MaiaGo(const char *fen, int selfElo, int oppoElo, MaiaResultBloc
             [[MLDictionaryFeatureProvider alloc] initWithDictionary:feats error:&err];
         if (!prov || err) { if (done) done(res); return; }
 
-        id<MLFeatureProvider> out = [gMaiaModel predictionFromFeatures:prov error:&err];
+        id<MLFeatureProvider> out = [model predictionFromFeatures:prov error:&err];
         if (!out || err) {
             if (done) done(res);
             return;

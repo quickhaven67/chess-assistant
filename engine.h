@@ -5,6 +5,7 @@ typedef struct EngineLine {
     bool hasScore;
     bool isMate;
     int  score;
+    bool isEngineBest;
 } EngineLine;
 
 typedef void (^EngineResultBlock)(const EngineLine *lines, int count);
@@ -20,6 +21,8 @@ void EngineGo(const char *fen, int depth, int elo, int multipv, EngineResultBloc
 int StockfishLegalMoves(const char *fen, char *out, int maxMoves);
 
 bool StockfishFenLegal(const char *fen);
+
+bool StockfishSeenSquares(const char *fen, int attackerColor, uint8_t out64[64]);
 
 #ifdef __cplusplus
 }

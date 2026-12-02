@@ -150,16 +150,25 @@ void handleLine(const std::string &ln) {
         { std::istringstream is(ln.substr(pvp + 4)); is >> firstMove; }
         if (firstMove.empty()) return;
 
-        Cand &c = gCand[idx];
-        c.move = firstMove; c.filled = true;
+        bool hasScore = false, isMate = false;
+        int score = 0;
         size_t sp = ln.find(" score ");
         if (sp != std::string::npos) {
             std::istringstream is(ln.substr(sp + 7));
             std::string kind; int val = 0;
             if (is >> kind >> val) {
-                if (kind == "cp")   { c.hasScore = true; c.isMate = false; c.score = val; }
-                else if (kind == "mate") { c.hasScore = true; c.isMate = true; c.score = val; }
+                if (kind == "cp")        { hasScore = true; isMate = false; score = val; }
+                else if (kind == "mate") { hasScore = true; isMate = true;  score = val; }
             }
+        }
+
+        std::lock_guard<std::mutex> lk(gReqMutex);
+        Cand &c = gCand[idx];
+        c.move = firstMove; c.filled = true;
+        if (hasScore) {
+            c.hasScore = true;
+            c.isMate = isMate;
+            c.score = score;
         }
         return;
     }
@@ -175,13 +184,33 @@ void handleLine(const std::string &ln) {
             std::lock_guard<std::mutex> lk(gReqMutex);
             cb = gPending; gPending = nil;
             gBusy = false;
+            bool matchedBm = false;
             for (int i = 1; i <= gWantPV && i <= MAXPV; i++) {
                 if (!gCand[i].filled) break;
                 EngineLine &l = out[count];
                 strncpy(l.move, gCand[i].move.c_str(), sizeof(l.move) - 1);
                 l.move[sizeof(l.move) - 1] = '\0';
                 l.hasScore = gCand[i].hasScore; l.isMate = gCand[i].isMate; l.score = gCand[i].score;
+                l.isEngineBest = (!bm.empty() && gCand[i].move == bm);
+                if (l.isEngineBest) matchedBm = true;
                 count++;
+            }
+
+            if (!matchedBm && !bm.empty() && bm != "(none)" && gWantPV == 1 && count > 0) {
+                for (int i = 1; i <= MAXPV; i++) {
+                    if (gCand[i].filled && gCand[i].move == bm) {
+                        if (count < MAXPV) {
+                            EngineLine &l = out[count++];
+                            strncpy(l.move, gCand[i].move.c_str(), sizeof(l.move) - 1);
+                            l.move[sizeof(l.move) - 1] = '\0';
+                            l.hasScore = gCand[i].hasScore;
+                            l.isMate = gCand[i].isMate;
+                            l.score = gCand[i].score;
+                            l.isEngineBest = true;
+                        }
+                        break;
+                    }
+                }
             }
 
             if (count == 0) {
@@ -189,6 +218,7 @@ void handleLine(const std::string &ln) {
                 strncpy(l.move, bm.c_str(), sizeof(l.move) - 1);
                 l.move[sizeof(l.move) - 1] = '\0';
                 l.hasScore = false; l.isMate = false; l.score = 0;
+                l.isEngineBest = true;
                 count = 1;
             }
             startNext_locked();
@@ -226,17 +256,29 @@ extern "C" void EngineStart(void) {
 }
 
 extern "C" void EngineGo(const char *fen, int depth, int elo, int multipv, EngineResultBlock done) {
+    if (!fen || !*fen) {
+        if (done) done(nullptr, 0);
+        return;
+    }
     EngineStart();
+    if (depth < 1) depth = 1;
     if (multipv < 1) multipv = 1; if (multipv > MAXPV) multipv = MAXPV;
 
-    std::lock_guard<std::mutex> lk(gReqMutex);
-
-    while (gQueue.size() >= 4) gQueue.pop_front();
-    gQueue.push_back(Req{ std::string(fen), depth, elo, multipv, [done copy] });
-    startNext_locked();
+    std::deque<EngineResultBlock> evicted;
+    {
+        std::lock_guard<std::mutex> lk(gReqMutex);
+        while (gQueue.size() >= 4) {
+            if (gQueue.front().cb) evicted.push_back(gQueue.front().cb);
+            gQueue.pop_front();
+        }
+        gQueue.push_back(Req{ std::string(fen), depth, elo, multipv, [done copy] });
+        startNext_locked();
+    }
+    for (auto &cb : evicted) cb(nullptr, 0);
 }
 
 extern "C" bool StockfishFenLegal(const char *fen) {
+    if (!fen || !*fen) return false;
     EngineStart();
     for (int i = 0; i < 500 && !gEngineReady.load(); i++)
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -257,6 +299,7 @@ extern "C" bool StockfishFenLegal(const char *fen) {
 }
 
 extern "C" int StockfishLegalMoves(const char *fen, char *out, int maxMoves) {
+    if (!fen || !*fen || !out || maxMoves <= 0) return 0;
     EngineStart();
     for (int i = 0; i < 500 && !gEngineReady.load(); i++)
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -279,4 +322,31 @@ extern "C" int StockfishLegalMoves(const char *fen, char *out, int maxMoves) {
         n++;
     }
     return n;
+}
+
+extern "C" bool StockfishSeenSquares(const char *fen, int attackerColor, uint8_t out64[64]) {
+    if (!fen || !*fen || !out64) return false;
+    std::memset(out64, 0, 64);
+    EngineStart();
+    for (int i = 0; i < 500 && !gEngineReady.load(); i++)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (!gEngineReady.load()) return false;
+
+    Position pos;
+    StateInfo si;
+    try {
+        pos.set(std::string(fen), false, &si);
+    } catch (...) {
+        return false;
+    }
+    if (!pos.pieces(WHITE, KING) || !pos.pieces(BLACK, KING)) return false;
+
+    Color attacker = (attackerColor == 1) ? BLACK : WHITE;
+    Color defender = ~attacker;
+    Bitboard occ = pos.pieces() ^ pos.pieces(defender, KING);
+    for (int sq = 0; sq < 64; sq++) {
+        Bitboard att = pos.attackers_to(Square(sq), occ) & pos.pieces(attacker);
+        out64[sq] = att ? 1 : 0;
+    }
+    return true;
 }

@@ -12,8 +12,6 @@
 
 #define PREF_ELO     @"ChessAssist_ELO"
 #define PREF_ENABLED @"ChessAssist_Enabled"
-#define PREF_SHOWN   @"ChessAssist_CreditShown"
-#define PREF_CREDIT2 @"ChessAssist_CreditShown2"
 #define PREF_WINPCT  @"ChessAssist_WinPct"
 #define PREF_ARROWS  @"ChessAssist_ArrowCount"
 #define PREF_ALPHA   @"ChessAssist_ArrowAlpha"
@@ -29,6 +27,8 @@
 #define PREF_APJITRNG @"ChessAssist_AutoPlayJitterRange"
 #define PREF_AP2ND    @"ChessAssist_AutoPlaySecondBest"
 #define PREF_AP2NDPCT @"ChessAssist_AutoPlaySecondBestPct"
+#define PREF_ASSIST_SIDE @"ChessAssist_AssistSide"
+#define PREF_STALEMATE   @"ChessAssist_StalemateGuard"
 #define DEFAULT_ELO  800
 
 static NSInteger gElo     = DEFAULT_ELO;
@@ -40,6 +40,10 @@ static NSDate   *gLastFetch = nil;
 static __weak id gOnlineGame = nil;
 static NSDate   *gLoadTime = nil;
 static NSInteger gMyColor = -1;
+static NSInteger gAssistSide = 0; // 0=Auto, 1=White, 2=Black, 3=Both
+static BOOL      gStalemateGuard = YES;
+static BOOL      gDrawMode = NO;
+static NSInteger gDrawColorIdx = 0;
 static double    gLastEval = 0;
 static BOOL      gHasEval  = NO;
 static int       gForcedFlip = -1;
@@ -82,23 +86,43 @@ static BOOL gSkipNextTap = NO;
 
 static NSMutableArray *gLog;
 static NSString *gLogPath = nil;
-static void dbg(NSString *msg) {
-    if (!gLog) gLog = [NSMutableArray array];
-    NSString *line = [NSString stringWithFormat:@"[%@] %@",
-        [NSDateFormatter localizedStringFromDate:[NSDate date]
-            dateStyle:NSDateFormatterNoStyle timeStyle:NSDateFormatterMediumStyle], msg];
-    [gLog addObject:line];
-    while (gLog.count > 200) [gLog removeObjectAtIndex:0];
+static NSString *const gLogLock = @"CHLogLock";
+static NSString *const gSwiftLock = @"CHSwiftLock";
+static uint64_t gGameEpoch = 0;
+static NSString *gLastEngineFEN = nil;
+static NSString *gLastEncoded = nil;
+static NSString *gLastOnlineKey = nil;
+static NSString *gLastOnlineFEN = nil;
+static NSString *gActiveFen = nil;
 
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        gLogPath = [[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject]
-                    stringByAppendingPathComponent:@"chessassist.log"];
-        [@"" writeToFile:gLogPath atomically:NO encoding:NSUTF8StringEncoding error:nil];
-    });
-    if (gLogPath) {
-        FILE *fp = fopen(gLogPath.fileSystemRepresentation, "a");
-        if (fp) { fputs([line UTF8String], fp); fputc('\n', fp); fclose(fp); }
+static void invalidatePositionCache(void) {
+    gLastFen = nil;
+    gLastEngineFEN = nil;
+    gLastEncoded = nil;
+    gLastOnlineKey = nil;
+    gLastOnlineFEN = nil;
+}
+
+static void dbg(NSString *msg) {
+    if (!msg) return;
+    NSString *ts = [NSDateFormatter localizedStringFromDate:[NSDate date]
+        dateStyle:NSDateFormatterNoStyle timeStyle:NSDateFormatterMediumStyle];
+    NSString *line = [NSString stringWithFormat:@"[%@] %@", ts ?: @"", msg];
+    @synchronized(gLogLock) {
+        if (!gLog) gLog = [NSMutableArray array];
+        [gLog addObject:line];
+        while (gLog.count > 200) [gLog removeObjectAtIndex:0];
+
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            gLogPath = [[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject]
+                        stringByAppendingPathComponent:@"chessassist.log"];
+            [@"" writeToFile:gLogPath atomically:NO encoding:NSUTF8StringEncoding error:nil];
+        });
+        if (gLogPath) {
+            FILE *fp = fopen(gLogPath.fileSystemRepresentation, "a");
+            if (fp) { fputs([line UTF8String], fp); fputc('\n', fp); fclose(fp); }
+        }
     }
 }
 
@@ -121,6 +145,8 @@ static void savePrefs(void) {
     [d setDouble:gAutoPlayJitterRange forKey:PREF_APJITRNG];
     [d setBool:gAutoPlaySecondBest forKey:PREF_AP2ND];
     [d setInteger:gAutoPlaySecondBestPct forKey:PREF_AP2NDPCT];
+    [d setInteger:gAssistSide forKey:PREF_ASSIST_SIDE];
+    [d setBool:gStalemateGuard forKey:PREF_STALEMATE];
     [d synchronize];
 }
 static void loadPrefs(void) {
@@ -152,9 +178,20 @@ static void loadPrefs(void) {
     if ([d objectForKey:PREF_AP2NDPCT]) {
         gAutoPlaySecondBestPct = [d integerForKey:PREF_AP2NDPCT];
     }
+    if ([d objectForKey:PREF_ASSIST_SIDE]) gAssistSide = [d integerForKey:PREF_ASSIST_SIDE];
+    if ([d objectForKey:PREF_STALEMATE]) gStalemateGuard = [d boolForKey:PREF_STALEMATE];
+    if (gAssistSide < 0 || gAssistSide > 3) gAssistSide = 0;
+    if (gArrowAlpha < 0.3) gArrowAlpha = 0.3;
+    if (gArrowAlpha > 1.0) gArrowAlpha = 1.0;
+    if (gArrowThick < 0.7) gArrowThick = 0.7;
+    if (gArrowThick > 1.4) gArrowThick = 1.4;
     if (gAutoPlaySecondBestPct < 0) gAutoPlaySecondBestPct = 0;
     if (gAutoPlaySecondBestPct > 50) gAutoPlaySecondBestPct = 50;
     if (gArrowCount < 1) gArrowCount = 1; if (gArrowCount > 3) gArrowCount = 3;
+    int minElo = gUseMaia ? 600 : 400;
+    int maxElo = gUseMaia ? 2900 : 3500;
+    if (gElo < minElo) gElo = minElo;
+    if (gElo > maxElo) gElo = maxElo;
 }
 
 static double evalToWinPct(double pawns, BOOL isMate, int mateIn) {
@@ -175,11 +212,37 @@ static NSInteger eloToDepth(NSInteger elo) {
     return 4;
 }
 
-static void showQualityToast(NSString *text, UIColor *color);
+static UIImage *chSymbol(NSString *name, CGFloat ptSize, UIImageSymbolWeight weight) {
+    if (!name.length) return nil;
+    if (@available(iOS 13, *)) {
+        UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:ptSize weight:weight];
+        return [UIImage systemImageNamed:name withConfiguration:cfg];
+    }
+    return nil;
+}
+
+static BOOL shouldAssistSide(int side) {
+    if (gAssistSide == 1) return (side == 0);
+    if (gAssistSide == 2) return (side == 1);
+    if (gAssistSide == 3) return YES;
+    return (gMyColor < 0 || gMyColor == side);
+}
+
+static int effectiveDisplayColor(void) {
+    if (gAssistSide == 1) return 0;
+    if (gAssistSide == 2) return 1;
+    if (gAssistSide == 3) return (gMyColor >= 0) ? (int)gMyColor : 0;
+    return (gMyColor >= 0) ? (int)gMyColor : 0;
+}
+
+static void showQualityToast(NSString *text, UIColor *color, NSString *symbolName);
 static void ensureMaiaLoaded(void);
 static NSString *buildPGN(void);
 static void updateEvalBar(void);
 static void removeEvalBar(void);
+static void refreshBoardOverlays(UIView *board, NSString *fen);
+static void clearStalemateLayers(void);
+static void setDrawModeEnabled(BOOL enabled);
 
 static NSString *formatEvalLabel(double evalUs, BOOL isMate, int mateIn) {
     if (isMate) return [NSString stringWithFormat:@"M%d", abs(mateIn)];
@@ -196,13 +259,17 @@ static NSString *qName(int i) {
         default:          return @"Blunder";
     }
 }
-static NSString *qSymbol(int i) {
+static NSString *qIconName(int i) {
     switch (i) {
-        case Q_BRILLIANT: return @"!!";  case Q_GREAT:   return @"!";
-        case Q_BEST:      return @"★";    case Q_EXCELLENT: return @"✓";
-        case Q_GOOD:      return @"•";    case Q_INACC:   return @"?!";
-        case Q_MISS:      return @"✗";    case Q_MISTAKE: return @"?";
-        default:          return @"??";
+        case Q_BRILLIANT: return @"sparkles";
+        case Q_GREAT:     return @"exclamationmark";
+        case Q_BEST:      return @"star.fill";
+        case Q_EXCELLENT: return @"checkmark";
+        case Q_GOOD:      return @"hand.thumbsup.fill";
+        case Q_INACC:     return @"questionmark";
+        case Q_MISS:      return @"xmark";
+        case Q_MISTAKE:   return @"exclamationmark.triangle.fill";
+        default:          return @"xmark.octagon.fill";
     }
 }
 static UIColor *qColor(int i) {
@@ -255,9 +322,10 @@ static int classifyMove(double winLoss, BOOL playedBest, BOOL onlyGood, BOOL sac
 }
 
 static void resetAccuracy(void) {
+    gGameEpoch++;
     gAccSum = 0; gAccCount = 0; gLastMoveQuality = nil;
     for (int i = 0; i < Q_COUNT; i++) gQ[i] = 0;
-    gQualHave = NO; gQualHave2nd = NO; gLastQualDone = nil;
+    gQualHave = NO; gQualHave2nd = NO; gQualFen = nil; gLastQualDone = nil;
 }
 
 static void noteUserEval(NSString *fen, double whiteEval, BOOL valid,
@@ -272,33 +340,42 @@ static void noteUserEval(NSString *fen, double whiteEval, BOOL valid,
 static void analyzeUserMove(NSString *oppFen) {
     if (!gTrackQuality || !oppFen.length) return;
     if ([oppFen isEqualToString:gLastQualDone]) return;
-    gLastQualDone = [oppFen copy];
-    if (!gQualHave) return;
+    if (!gQualHave || !gQualFen.length) return;
     if ([oppFen isEqualToString:gQualFen]) return;
-    if (gMyColor < 0) return;
+    BOOL stmWhite = ([oppFen rangeOfString:@" w "].location != NSNotFound);
+    int moverColor = stmWhite ? 1 : 0;
+    int userColor = (gAssistSide == 1) ? 0 :
+                    (gAssistSide == 2) ? 1 :
+                    (gAssistSide == 3) ? moverColor :
+                    (gMyColor >= 0 ? (int)gMyColor : -1);
+    if (userColor < 0) return;
+    if (gAssistSide != 3 && moverColor != userColor) return;
+    gLastQualDone = [oppFen copy];
 
     double beforeWhite = gQualWhiteEval;
     double secondWhite = gQual2ndWhite;
     BOOL   have2nd     = gQualHave2nd;
     NSString *beforeFen = [gQualFen copy];
-    int    userColor   = gMyColor;
-    BOOL   stmWhite    = ([oppFen rangeOfString:@" w "].location != NSNotFound);
     NSInteger depth    = MAX(14, eloToDepth(gElo)); // stable evals matter more than speed here
+    uint64_t epoch     = gGameEpoch;
 
-    EngineGo([oppFen UTF8String], (int)depth, (int)gElo, 1,
+    EngineGo([oppFen UTF8String], (int)depth, 3500, 1,
              ^(const EngineLine *lines, int count) {
         BOOL hs   = count > 0 && lines[0].hasScore;
         BOOL mate = count > 0 && lines[0].isMate;
         int  sc   = count > 0 ? lines[0].score : 0;
-        if (!hs || mate) return;
-        double afterWhite = (sc / 100.0) * (stmWhite ? 1 : -1);
+        if (!hs || (mate && sc == 0)) return;
+        double afterWhite = mate ? 0.0 : ((sc / 100.0) * (stmWhite ? 1 : -1));
+        int mateForWhite = mate ? (stmWhite ? sc : -sc) : 0;
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (!gTrackQuality || epoch != gGameEpoch) return;
             double beforeUs = (userColor == 1) ? -beforeWhite : beforeWhite;
             double afterUs  = (userColor == 1) ? -afterWhite  : afterWhite;
             double secondUs = (userColor == 1) ? -secondWhite : secondWhite;
+            int mateForUs   = (userColor == 1) ? -mateForWhite : mateForWhite;
 
             double winBefore = evalToWinPct(beforeUs, NO, 0);
-            double winAfter  = evalToWinPct(afterUs, NO, 0);
+            double winAfter  = mate ? (mateForUs > 0 ? 100.0 : 0.0) : evalToWinPct(afterUs, NO, 0);
             double winLoss   = winBefore - winAfter;
             if (winLoss < 0) winLoss = 0;
 
@@ -314,7 +391,7 @@ static void analyzeUserMove(NSString *oppFen) {
             double acc = moveAccuracy(winBefore, winAfter);
             gAccSum += acc; gAccCount++;
             gLastMoveQuality = [NSString stringWithFormat:@"%@ (-%.1f%%)", qName(cat), winLoss];
-            showQualityToast([NSString stringWithFormat:@"%@ %@", qSymbol(cat), qName(cat)], qColor(cat));
+            showQualityToast(qName(cat), qColor(cat), qIconName(cat));
         });
     });
 }
@@ -446,9 +523,11 @@ static NSString *decodeTCNToFEN(NSString *initialFEN, NSString *encoded) {
             int pieceIdx = offset / 3;
             int dir = offset % 3;
             static const char promoChars[] = "qnrb";
-            if (pieceIdx < 4) promo = promoChars[pieceIdx];
+            if (pieceIdx < 0 || pieceIdx >= 4) continue;
+            promo = promoChars[pieceIdx];
             int fromFile = from % 8;
             int toFile = fromFile + dir - 1;
+            if (toFile < 0 || toFile > 7) continue;
             to = (from >= 48) ? (56 + toFile) : (0 + toFile);
         }
         applyMove(from, to, promo);
@@ -470,6 +549,8 @@ static NSDate *gBotSeen    = nil;
 static NSDate *gOnlineSeen = nil;
 static NSArray *gCurrentArrows = nil;
 static BOOL    gArrowFlipped = NO;
+static CGRect  gArrowBounds = CGRectZero;
+static __weak UIView *gArrowBoard = nil;
 
 static CGPoint squareToPoint(int sq, CGRect bounds, BOOL flipped) {
     int file = sq % 8;
@@ -532,6 +613,8 @@ static void clearArrow(void) {
         [gArrowLayers removeAllObjects];
     }
     gCurrentArrows = nil;
+    gArrowBounds = CGRectZero;
+    gArrowBoard = nil;
 }
 
 static CAShapeLayer *buildArrowLayer(NSString *moveUCI, CGRect bounds, BOOL flipped,
@@ -581,10 +664,15 @@ static CAShapeLayer *buildArrowLayer(NSString *moveUCI, CGRect bounds, BOOL flip
 static void drawArrowsCore(UIView *board, BOOL flipped) {
     if (!board || !board.window || !gCurrentArrows.count) return;
     CGRect bounds = board.bounds;
+    if (bounds.size.width < 8 || bounds.size.height < 8) return;
     CGFloat sqSize = bounds.size.width / 8.0;
     if (!gArrowLayers) gArrowLayers = [NSMutableArray array];
     for (CALayer *l in gArrowLayers) [l removeFromSuperlayer];
     [gArrowLayers removeAllObjects];
+
+    gArrowFlipped = flipped;
+    gArrowBounds = bounds;
+    gArrowBoard = board;
 
     for (NSDictionary *a in gCurrentArrows) {
         CAShapeLayer *layer = buildArrowLayer(a[@"move"], bounds, flipped,
@@ -592,6 +680,11 @@ static void drawArrowsCore(UIView *board, BOOL flipped) {
         if (layer) { [board.layer addSublayer:layer]; [gArrowLayers addObject:layer]; }
 
         NSString *label = a[@"label"];
+        if (a[@"rawEvalUs"] && ![a[@"isPolicy"] boolValue]) {
+            label = formatEvalLabel([a[@"rawEvalUs"] doubleValue],
+                                    [a[@"isMate"] boolValue],
+                                    [a[@"mateIn"] intValue]);
+        }
         int fromSq = 0, toSq = 0;
         if (gShowEvalLabels && label.length && parseMoveUCI(a[@"move"], &fromSq, &toSq)) {
             CGPoint toPt = squareToPoint(toSq, bounds, flipped);
@@ -613,9 +706,11 @@ static void drawArrowsCore(UIView *board, BOOL flipped) {
 
 static void reassertArrow(UIView *board);
 static BOOL isBoardOnScreen(UIView *v);
+static BOOL detectBoardFlipped(UIView *board);
 
 static void drawArrowsOnBoard(NSArray *arrows, UIView *board, BOOL flipped) {
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (!gEnabled) return;
         clearArrow();
         gCurrentArrows = [arrows copy];
         gArrowFlipped = flipped;
@@ -631,13 +726,20 @@ static void drawArrowsOnBoard(NSArray *arrows, UIView *board, BOOL flipped) {
 }
 
 static void reassertArrow(UIView *board) {
-    if (!gCurrentArrows.count || !board || !board.window) return;
+    if (!gEnabled || !gCurrentArrows.count || !board || !board.window) return;
+    BOOL curFlipped = detectBoardFlipped(board);
     CALayer *first = gArrowLayers.firstObject;
-    if (first && first.superlayer == board.layer) return;
-    drawArrowsCore(board, gArrowFlipped);
+    if (first && first.superlayer == board.layer &&
+        gArrowBoard == board &&
+        curFlipped == gArrowFlipped &&
+        CGRectEqualToRect(gArrowBounds, board.bounds)) {
+        return;
+    }
+    drawArrowsCore(board, curFlipped);
 }
 
 static void showSettingsMenu(void);
+static void updateFloatBtn(NSString *text);
 
 @interface CHAssistBtnHandler : NSObject
 + (void)floatBtnTapped;
@@ -653,8 +755,15 @@ static void showSettingsMenu(void);
 + (void)handlePan:(UIPanGestureRecognizer *)pan {
     UIView *btn = pan.view;
     UIView *container = btn.superview;
+    if (!btn || !container) return;
     CGPoint translation = [pan translationInView:container];
-    btn.center = CGPointMake(btn.center.x + translation.x, btn.center.y + translation.y);
+    CGFloat hw = btn.bounds.size.width * 0.5;
+    CGFloat hh = btn.bounds.size.height * 0.5;
+    CGFloat minX = hw + 4.0, maxX = MAX(minX, container.bounds.size.width - hw - 4.0);
+    CGFloat minY = hh + 20.0, maxY = MAX(minY, container.bounds.size.height - hh - 20.0);
+    CGFloat nx = MIN(maxX, MAX(minX, btn.center.x + translation.x));
+    CGFloat ny = MIN(maxY, MAX(minY, btn.center.y + translation.y));
+    btn.center = CGPointMake(nx, ny);
     [pan setTranslation:CGPointZero inView:container];
 }
 + (void)handleLongPress:(UILongPressGestureRecognizer *)lp {
@@ -662,15 +771,47 @@ static void showSettingsMenu(void);
     gSkipNextTap = YES;
     gEnabled = !gEnabled;
     savePrefs();
-    if (!gEnabled) clearArrow();
+    if (!gEnabled) {
+        clearArrow();
+        removeEvalBar();
+        updateFloatBtn(nil);
+        refreshBoardOverlays(gDrawBoard ?: gBoardView, gActiveFen);
+    } else {
+        clearStalemateLayers();
+        invalidatePositionCache();
+    }
     dbg([NSString stringWithFormat:@"quick toggle: %@", gEnabled ? @"ON" : @"OFF"]);
-    showQualityToast(gEnabled ? @"▶ Assistant On" : @"⏸ Assistant Paused",
-                     gEnabled ? CH_ACCENT : [UIColor systemRedColor]);
+    showQualityToast(gEnabled ? @"Assistant On" : @"Assistant Paused",
+                     gEnabled ? CH_ACCENT : [UIColor systemRedColor],
+                     gEnabled ? @"play.fill" : @"pause.fill");
 }
 @end
 
 static UIWindow *gBtnWin = nil;
 static UIButton *gFloatBtn = nil;
+static UIWindow *gMenuWin = nil;
+static UIWindow *gDrawToolbarWin = nil;
+static UIView   *gDrawToolbarView = nil;
+
+static UIWindow *findAppMainWindow(void) {
+    if (@available(iOS 13, *)) {
+        for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
+            if (![sc isKindOfClass:[UIWindowScene class]]) continue;
+            if (sc.activationState != UISceneActivationStateForegroundActive) continue;
+            UIWindowScene *ws = (UIWindowScene *)sc;
+            for (UIWindow *w in ws.windows) {
+                if (w == gBtnWin || w == gMenuWin || w == gDrawToolbarWin || w.hidden) continue;
+                return w;
+            }
+        }
+    }
+    UIWindow *dw = [UIApplication sharedApplication].delegate.window;
+    if (dw && dw != gBtnWin && dw != gMenuWin && dw != gDrawToolbarWin) return dw;
+    for (UIWindow *w in [UIApplication sharedApplication].windows) {
+        if (w != gBtnWin && w != gMenuWin && w != gDrawToolbarWin && !w.hidden) return w;
+    }
+    return nil;
+}
 
 static void setupFloatingButton(void) {
     if (gBtnWin) return;
@@ -684,6 +825,7 @@ static void setupFloatingButton(void) {
                 break;
             }
         }
+        if (!activeScene && !findAppMainWindow()) return;
     }
 
     if (@available(iOS 13, *)) {
@@ -696,23 +838,21 @@ static void setupFloatingButton(void) {
     gBtnWin.userInteractionEnabled = YES;
     gBtnWin.rootViewController = [[UIViewController alloc] init];
     gBtnWin.rootViewController.view.backgroundColor = [UIColor clearColor];
-
     gBtnWin.rootViewController.view.userInteractionEnabled = YES;
 
     CGFloat btnSize = 40;
-    CGFloat screenW = [UIScreen mainScreen].bounds.size.width;
-    CGFloat screenH = [UIScreen mainScreen].bounds.size.height;
+    CGFloat screenW = gBtnWin.bounds.size.width > 0 ? gBtnWin.bounds.size.width : [UIScreen mainScreen].bounds.size.width;
+    CGFloat screenH = gBtnWin.bounds.size.height > 0 ? gBtnWin.bounds.size.height : [UIScreen mainScreen].bounds.size.height;
     CGFloat x = screenW - btnSize - 8;
     CGFloat y = screenH * 0.45;
 
     gFloatBtn = [UIButton buttonWithType:UIButtonTypeCustom];
-    gFloatBtn.frame = CGRectMake(x, y, btnSize, btnSize);
+    gFloatBtn.frame = CGRectMake(x, y, btnSize, 32);
     gFloatBtn.backgroundColor = [UIColor colorWithRed:0.15 green:0.15 blue:0.15 alpha:0.85];
+    gFloatBtn.tintColor = [UIColor whiteColor];
     gFloatBtn.layer.cornerRadius = 8;
     gFloatBtn.layer.borderColor = [UIColor colorWithWhite:0.4 alpha:1].CGColor;
     gFloatBtn.layer.borderWidth = 1;
-    [gFloatBtn setTitle:@"♟" forState:UIControlStateNormal];
-    gFloatBtn.titleLabel.font = [UIFont systemFontOfSize:20];
     [gFloatBtn addTarget:[CHAssistBtnHandler class] action:@selector(floatBtnTapped) forControlEvents:UIControlEventTouchUpInside];
 
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:[CHAssistBtnHandler class] action:@selector(handlePan:)];
@@ -725,26 +865,29 @@ static void setupFloatingButton(void) {
 
     [gBtnWin.rootViewController.view addSubview:gFloatBtn];
     gBtnWin.hidden = NO;
-    [gBtnWin makeKeyAndVisible];
-
-    [[UIApplication sharedApplication].delegate.window makeKeyWindow];
+    updateFloatBtn(nil);
 }
 
 %hook UIWindow
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     if (self == gBtnWin) {
-
         CGPoint btnPoint = [gFloatBtn convertPoint:point fromView:self.rootViewController.view];
         if ([gFloatBtn pointInside:btnPoint withEvent:event]) {
             return gFloatBtn;
         }
         return nil;
     }
+    if (self == gDrawToolbarWin) {
+        if (!gDrawToolbarView || gDrawToolbarWin.hidden) return nil;
+        CGPoint tbPoint = [gDrawToolbarView convertPoint:point fromView:self.rootViewController.view];
+        if ([gDrawToolbarView pointInside:tbPoint withEvent:event]) {
+            return [gDrawToolbarView hitTest:tbPoint withEvent:event] ?: gDrawToolbarView;
+        }
+        return nil;
+    }
     return %orig;
 }
 %end
-
-static UIWindow *gMenuWin = nil;
 
 static UIWindow *menuWin(void) {
     if (gMenuWin) return gMenuWin;
@@ -767,7 +910,7 @@ static UIWindow *menuWin(void) {
 
 static void hideMenu(void) {
     gMenuWin.hidden = YES;
-    [[UIApplication sharedApplication].delegate.window makeKeyWindow];
+    [findAppMainWindow() makeKeyWindow];
 }
 
 static void showAC(UIAlertController *ac) {
@@ -783,253 +926,40 @@ static void showAC(UIAlertController *ac) {
 static UIView *findBoardArea(UIView *view, int depth);
 
 static void showDebugLog(void) {
-    NSString *logStr = gLog.count ? [gLog componentsJoinedByString:@"\n"] : @"No entries.";
+    NSString *logStr;
+    @synchronized(gLogLock) {
+        logStr = gLog.count ? [gLog componentsJoinedByString:@"\n"] : @"No entries.";
+    }
     UIAlertController *ac = [UIAlertController
         alertControllerWithTitle:@"Debug Log"
         message:logStr
         preferredStyle:UIAlertControllerStyleAlert];
-    [ac addAction:[UIAlertAction actionWithTitle:@"📋 Copy Logs" style:UIAlertActionStyleDefault
+    UIAlertAction *copyAct = [UIAlertAction actionWithTitle:@"Copy Logs" style:UIAlertActionStyleDefault
         handler:^(UIAlertAction *_) {
             [UIPasteboard generalPasteboard].string = logStr;
             hideMenu();
-        }]];
+        }];
+    @try {
+        UIImage *copyImg = chSymbol(@"doc.on.doc", 16, UIImageSymbolWeightRegular);
+        if (copyImg) [copyAct setValue:copyImg forKey:@"image"];
+    } @catch (NSException *e) {}
+    [ac addAction:copyAct];
     [ac addAction:[UIAlertAction actionWithTitle:@"Clear" style:UIAlertActionStyleDestructive
-        handler:^(UIAlertAction *_) { [gLog removeAllObjects]; hideMenu(); }]];
+        handler:^(UIAlertAction *_) {
+            @synchronized(gLogLock) { [gLog removeAllObjects]; }
+            hideMenu();
+        }]];
     [ac addAction:[UIAlertAction actionWithTitle:@"Close" style:UIAlertActionStyleCancel
         handler:^(UIAlertAction *_) { hideMenu(); }]];
     showAC(ac);
 }
-
-static void showCredits(void) {
-    UIAlertController *ac = [UIAlertController
-        alertControllerWithTitle:@"Chess Assistant"
-        message:@"Made by @epicccccc\n\nYouTube: @epicccccc\nDiscord: itzzace.\n\nSF18 + Auto Play by Yousseif\nGitHub: usif-x"
-        preferredStyle:UIAlertControllerStyleAlert];
-    [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault
-        handler:^(UIAlertAction *_) { hideMenu(); }]];
-    showAC(ac);
-}
-
-#if 0
-static void reopenSettings(void) {
-    hideMenu();
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{ showSettingsMenu(); });
-}
-#endif
 
 static void redrawArrows(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         UIView *b = gDrawBoard ?: gBoardView;
-        if (b && b.window && gCurrentArrows.count) drawArrowsCore(b, gArrowFlipped);
+        if (b && b.window && gCurrentArrows.count) drawArrowsCore(b, detectBoardFlipped(b));
     });
 }
-
-#if 0
-static void showEloMenu(void) {
-    UIAlertController *ac = [UIAlertController
-        alertControllerWithTitle:@"Set ELO"
-        message:@"Higher = stronger but riskier. ⚠️ = above ~1500 (ban risk)."
-        preferredStyle:UIAlertControllerStyleActionSheet];
-
-    NSArray *levels = @[@400, @600, @800, @1000, @1200, @1400, @1600, @1800,
-                        @2000, @2200, @2400, @2800, @3200, @3500];
-    NSArray *names  = @[@"400 Novice", @"600 Beginner", @"800 Casual", @"1000 Improving",
-                        @"1200 Intermediate", @"1400 Club", @"1600 Strong Club", @"1800 Expert",
-                        @"2000 Candidate Master", @"2200 Master", @"2400 IM/GM",
-                        @"2800 Super-GM", @"3200 Engine", @"3500 Max"];
-    for (NSUInteger i = 0; i < levels.count; i++) {
-        NSInteger lvl = [levels[i] integerValue];
-        [ac addAction:[UIAlertAction
-            actionWithTitle:[NSString stringWithFormat:@"%@%@%@", names[i],
-                             lvl > 1500 ? @" ⚠️" : @"", lvl == gElo ? @" ✓" : @""]
-            style:UIAlertActionStyleDefault
-            handler:^(UIAlertAction *_) {
-                gElo = lvl;
-                savePrefs();
-                dbg([NSString stringWithFormat:@"ELO set to %ld", (long)lvl]);
-                if (lvl > 1500) {
-                    UIAlertController *w = [UIAlertController
-                        alertControllerWithTitle:@"⚠️ Ban Risk"
-                        message:@"Playing above ~1500 strength is much easier for Chess.com's "
-                                 "fair-play system to detect and greatly increases your risk of "
-                                 "an account ban. Lower ELO is safer."
-                        preferredStyle:UIAlertControllerStyleAlert];
-                    [w addAction:[UIAlertAction actionWithTitle:@"I understand"
-                        style:UIAlertActionStyleDestructive
-                        handler:^(UIAlertAction *_2) { hideMenu(); }]];
-                    showAC(w);
-                } else {
-                    hideMenu();
-                }
-            }]];
-    }
-    [ac addAction:[UIAlertAction actionWithTitle:@"Close" style:UIAlertActionStyleCancel
-        handler:^(UIAlertAction *_) { hideMenu(); }]];
-
-    UIPopoverPresentationController *pop = ac.popoverPresentationController;
-    if (pop) {
-        UIView *v = menuWin().rootViewController.view;
-        pop.sourceView = v;
-        pop.sourceRect = CGRectMake(CGRectGetMidX(v.bounds), CGRectGetMidY(v.bounds), 0, 0);
-        pop.permittedArrowDirections = 0;
-    }
-    dispatch_async(dispatch_get_main_queue(), ^{ showAC(ac); });
-}
-
-static void showArrowStyleMenu(void) {
-    NSString *opacityTxt = [NSString stringWithFormat:@"Opacity: %.0f%%", gArrowAlpha * 100];
-    NSString *thickTxt   = gArrowThick < 0.85 ? @"Thickness: Thin" :
-                           (gArrowThick > 1.2 ? @"Thickness: Thick" : @"Thickness: Normal");
-    UIAlertController *ac = [UIAlertController
-        alertControllerWithTitle:@"Arrow Style" message:nil
-        preferredStyle:UIAlertControllerStyleActionSheet];
-
-    [ac addAction:[UIAlertAction
-        actionWithTitle:[NSString stringWithFormat:@"Color: %@", gArrowEvalColor ? @"By Eval" : @"Green"]
-        style:UIAlertActionStyleDefault handler:^(UIAlertAction *_) {
-            gArrowEvalColor = !gArrowEvalColor; savePrefs(); redrawArrows();
-            hideMenu(); dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3*NSEC_PER_SEC)),
-                dispatch_get_main_queue(), ^{ showArrowStyleMenu(); });
-        }]];
-    [ac addAction:[UIAlertAction actionWithTitle:opacityTxt
-        style:UIAlertActionStyleDefault handler:^(UIAlertAction *_) {
-            CGFloat steps[] = {0.4, 0.55, 0.7, 0.85, 1.0};
-            int idx = 0; for (int i = 0; i < 5; i++) if (gArrowAlpha >= steps[i] - 0.01) idx = i;
-            gArrowAlpha = steps[(idx + 1) % 5]; savePrefs(); redrawArrows();
-            hideMenu(); dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3*NSEC_PER_SEC)),
-                dispatch_get_main_queue(), ^{ showArrowStyleMenu(); });
-        }]];
-    [ac addAction:[UIAlertAction actionWithTitle:thickTxt
-        style:UIAlertActionStyleDefault handler:^(UIAlertAction *_) {
-            gArrowThick = gArrowThick < 0.85 ? 1.0 : (gArrowThick > 1.2 ? 0.7 : 1.4);
-            savePrefs(); redrawArrows();
-            hideMenu(); dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3*NSEC_PER_SEC)),
-                dispatch_get_main_queue(), ^{ showArrowStyleMenu(); });
-        }]];
-    [ac addAction:[UIAlertAction
-        actionWithTitle:[NSString stringWithFormat:@"Eval Labels: %@", gShowEvalLabels ? @"On" : @"Off"]
-        style:UIAlertActionStyleDefault handler:^(UIAlertAction *_) {
-            gShowEvalLabels = !gShowEvalLabels; savePrefs(); redrawArrows();
-            hideMenu(); dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3*NSEC_PER_SEC)),
-                dispatch_get_main_queue(), ^{ showArrowStyleMenu(); });
-        }]];
-    [ac addAction:[UIAlertAction actionWithTitle:@"‹ Back" style:UIAlertActionStyleCancel
-        handler:^(UIAlertAction *_) { reopenSettings(); }]];
-
-    UIPopoverPresentationController *pop = ac.popoverPresentationController;
-    if (pop) {
-        UIView *v = menuWin().rootViewController.view;
-        pop.sourceView = v;
-        pop.sourceRect = CGRectMake(CGRectGetMidX(v.bounds), CGRectGetMidY(v.bounds), 0, 0);
-        pop.permittedArrowDirections = 0;
-    }
-    dispatch_async(dispatch_get_main_queue(), ^{ showAC(ac); });
-}
-
-static void showSettingsMenu(void) {
-    NSString *accLine = @"";
-    if (gTrackQuality && gAccCount > 0) {
-        accLine = [NSString stringWithFormat:@"\nAccuracy: %.0f%% (%d moves)\n✓%d  ?!%d  ?%d  ??%d%@",
-                   gAccSum / gAccCount, gAccCount, gQGood, gQInacc, gQMist, gQBlund,
-                   gLastMoveQuality.length ? [@"\nLast: " stringByAppendingString:gLastMoveQuality] : @""];
-    }
-    UIAlertController *ac = [UIAlertController
-        alertControllerWithTitle:@"Chess Assistant"
-        message:[NSString stringWithFormat:@"ELO: %ld | %@ | Depth: %ld\nPlaying: %@%@\n\nby @epicccccc",
-                 (long)gElo, gEnabled ? @"ON" : @"OFF", (long)eloToDepth(gElo),
-                 gMyColor == 0 ? @"White" : (gMyColor == 1 ? @"Black" : @"Unknown"), accLine]
-        preferredStyle:UIAlertControllerStyleActionSheet];
-
-    [ac addAction:[UIAlertAction
-        actionWithTitle:[NSString stringWithFormat:@"🎚 Set ELO (%ld)%@", (long)gElo,
-                         gElo > 1500 ? @" ⚠️" : @""]
-        style:UIAlertActionStyleDefault
-        handler:^(UIAlertAction *_) {
-            hideMenu();
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{ showEloMenu(); });
-        }]];
-
-    [ac addAction:[UIAlertAction
-        actionWithTitle:[NSString stringWithFormat:@"📊 Eval: %@", gShowWinPct ? @"Win %" : @"Centipawn"]
-        style:UIAlertActionStyleDefault
-        handler:^(UIAlertAction *_) {
-            gShowWinPct = !gShowWinPct; savePrefs();
-            dbg([NSString stringWithFormat:@"Eval display: %@", gShowWinPct ? @"win%" : @"cp"]);
-            reopenSettings();
-        }]];
-
-    [ac addAction:[UIAlertAction
-        actionWithTitle:[NSString stringWithFormat:@"➹ Arrows: %ld", (long)gArrowCount]
-        style:UIAlertActionStyleDefault
-        handler:^(UIAlertAction *_) {
-            gArrowCount = (gArrowCount % 3) + 1;
-            savePrefs();
-            gLastFen = nil;
-            dbg([NSString stringWithFormat:@"Arrows: %ld", (long)gArrowCount]);
-            reopenSettings();
-        }]];
-
-    [ac addAction:[UIAlertAction actionWithTitle:@"🎨 Arrow Style"
-        style:UIAlertActionStyleDefault
-        handler:^(UIAlertAction *_) {
-            hideMenu();
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{ showArrowStyleMenu(); });
-        }]];
-
-    [ac addAction:[UIAlertAction
-        actionWithTitle:[NSString stringWithFormat:@"🎯 Move Analysis: %@", gTrackQuality ? @"On" : @"Off"]
-        style:UIAlertActionStyleDefault
-        handler:^(UIAlertAction *_) {
-            gTrackQuality = !gTrackQuality; savePrefs();
-            if (!gTrackQuality) resetAccuracy();
-            dbg([NSString stringWithFormat:@"Move analysis: %@", gTrackQuality ? @"on" : @"off"]);
-            reopenSettings();
-        }]];
-
-    [ac addAction:[UIAlertAction
-        actionWithTitle:gEnabled ? @"⏸ Disable" : @"▶ Enable"
-        style:UIAlertActionStyleDestructive
-        handler:^(UIAlertAction *_) {
-            gEnabled = !gEnabled;
-            savePrefs();
-            if (!gEnabled) clearArrow();
-            dbg([NSString stringWithFormat:@"Toggled: %@", gEnabled ? @"ON" : @"OFF"]);
-            hideMenu();
-        }]];
-
-    [ac addAction:[UIAlertAction actionWithTitle:@"📋 Debug Log"
-        style:UIAlertActionStyleDefault
-        handler:^(UIAlertAction *_) {
-            hideMenu();
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{ showDebugLog(); });
-        }]];
-
-    [ac addAction:[UIAlertAction actionWithTitle:@"Credits"
-        style:UIAlertActionStyleDefault
-        handler:^(UIAlertAction *_) {
-            hideMenu();
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{ showCredits(); });
-        }]];
-
-    [ac addAction:[UIAlertAction actionWithTitle:@"Close"
-        style:UIAlertActionStyleCancel
-        handler:^(UIAlertAction *_) { hideMenu(); }]];
-
-    UIPopoverPresentationController *pop = ac.popoverPresentationController;
-    if (pop) {
-        UIView *v = menuWin().rootViewController.view;
-        pop.sourceView = v;
-        pop.sourceRect = CGRectMake(CGRectGetMidX(v.bounds), CGRectGetMidY(v.bounds), 0, 0);
-        pop.permittedArrowDirections = 0;
-    }
-    dispatch_async(dispatch_get_main_queue(), ^{ showAC(ac); });
-}
-#endif
 
 
 @interface CHPad : UILabel @end
@@ -1138,6 +1068,7 @@ static void clampGeloToActiveRange(void) {
     UIStackView *_stack;
     UIScrollView *_scroll;
     UILabel     *_eloValue;
+    UIImageView *_eloWarnIcon;
     UILabel     *_eloTier;
     UILabel     *_apDelayValue;
     UILabel     *_apJitterValue;
@@ -1276,13 +1207,25 @@ static void clampGeloToActiveRange(void) {
     return sw;
 }
 
-- (CHPad *)chip:(NSString *)t color:(UIColor *)col {
-    CHPad *p = [[CHPad alloc] init];
-    p.text = t; p.font = [UIFont boldSystemFontOfSize:13];
-    p.textColor = UIColor.whiteColor; p.textAlignment = NSTextAlignmentCenter;
-    p.backgroundColor = [col colorWithAlphaComponent:0.9];
-    p.layer.cornerRadius = 8; p.clipsToBounds = YES;
-    return p;
+- (UIView *)iconBadge:(NSString *)sym color:(UIColor *)col {
+    UIView *box = [[UIView alloc] init];
+    box.backgroundColor = [col colorWithAlphaComponent:0.9];
+    box.layer.cornerRadius = 7;
+    box.clipsToBounds = YES;
+    UIImageView *iv = [[UIImageView alloc] initWithImage:chSymbol(sym, 12, UIImageSymbolWeightBold)];
+    iv.tintColor = UIColor.whiteColor;
+    iv.contentMode = UIViewContentModeScaleAspectFit;
+    iv.translatesAutoresizingMaskIntoConstraints = NO;
+    [box addSubview:iv];
+    [NSLayoutConstraint activateConstraints:@[
+        [box.widthAnchor constraintEqualToConstant:24],
+        [box.heightAnchor constraintEqualToConstant:24],
+        [iv.centerXAnchor constraintEqualToAnchor:box.centerXAnchor],
+        [iv.centerYAnchor constraintEqualToAnchor:box.centerYAnchor],
+        [iv.widthAnchor constraintEqualToConstant:14],
+        [iv.heightAnchor constraintEqualToConstant:14]
+    ]];
+    return box;
 }
 
 - (UIButton *)bigBtn:(NSString *)t color:(UIColor *)col sel:(SEL)sel {
@@ -1296,11 +1239,17 @@ static void clampGeloToActiveRange(void) {
     return b;
 }
 
-- (UIButton *)smallBtn:(NSString *)t sel:(SEL)sel {
+- (UIButton *)smallBtn:(NSString *)t icon:(NSString *)sym sel:(SEL)sel {
     UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
     [b setTitle:t forState:UIControlStateNormal];
     [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    b.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
+    b.tintColor = UIColor.whiteColor;
+    b.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
+    UIImage *img = chSymbol(sym, 14, UIImageSymbolWeightMedium);
+    if (img) {
+        [b setImage:img forState:UIControlStateNormal];
+        b.imageEdgeInsets = UIEdgeInsetsMake(0, -6, 0, 6);
+    }
     b.backgroundColor = [UIColor colorWithWhite:1 alpha:0.1]; b.layer.cornerRadius = 12;
     [b.heightAnchor constraintEqualToConstant:44].active = YES;
     [b addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
@@ -1327,7 +1276,7 @@ static void clampGeloToActiveRange(void) {
         UIStackView *breakdown = [[UIStackView alloc] init];
         breakdown.axis = UILayoutConstraintAxisVertical; breakdown.spacing = 6;
         for (int i = 0; i < Q_COUNT; i++) {
-            CHPad *sym = [self chip:qSymbol(i) color:qColor(i)];
+            UIView *sym = [self iconBadge:qIconName(i) color:qColor(i)];
             [sym setContentHuggingPriority:1000 forAxis:UILayoutConstraintAxisHorizontal];
             UILabel *name = [self lbl:qName(i) size:13 weight:UIFontWeightMedium color:UIColor.whiteColor];
             UIStackView *left = [[UIStackView alloc] initWithArrangedSubviews:@[sym, name]];
@@ -1424,31 +1373,42 @@ static void clampGeloToActiveRange(void) {
         for (UIView *v in [_stack.arrangedSubviews copy]) { [_stack removeArrangedSubview:v]; [v removeFromSuperview]; }
 
         UIButton *x = [UIButton buttonWithType:UIButtonTypeSystem];
-        [x setTitle:@"✕" forState:UIControlStateNormal];
-        x.titleLabel.font = [UIFont systemFontOfSize:20];
-        [x setTitleColor:[UIColor colorWithWhite:0.7 alpha:1] forState:UIControlStateNormal];
+        [x setImage:chSymbol(@"xmark", 16, UIImageSymbolWeightBold) forState:UIControlStateNormal];
+        x.tintColor = [UIColor colorWithWhite:0.7 alpha:1];
         [x addTarget:self action:@selector(closeTap) forControlEvents:UIControlEventTouchUpInside];
         [x setContentHuggingPriority:1000 forAxis:UILayoutConstraintAxisHorizontal];
+        [x.widthAnchor constraintEqualToConstant:32].active = YES;
+        [x.heightAnchor constraintEqualToConstant:32].active = YES;
         UIStackView *hdr = [[UIStackView alloc] initWithArrangedSubviews:@[
             [self lbl:@"Chess Assistant" size:22 weight:UIFontWeightBold color:UIColor.whiteColor], x]];
         hdr.axis = UILayoutConstraintAxisHorizontal; hdr.alignment = UIStackViewAlignmentCenter;
         [_stack addArrangedSubview:hdr];
 
-        NSString *sub = [NSString stringWithFormat:@"%@ · Depth %ld · %@ · Playing %@",
+        NSString *assistStr = (gAssistSide == 1) ? @"White" :
+                              (gAssistSide == 2) ? @"Black" :
+                              (gAssistSide == 3) ? @"Both" : @"Auto";
+        NSString *sub = [NSString stringWithFormat:@"%@ · Depth %ld · %@ · %@ (%@)",
             gEnabled ? @"Active" : @"Paused",
             (long)eloToDepth(gElo),
             gUseMaia ? @"Maia" : @"Stockfish",
-            gMyColor == 0 ? @"White" : (gMyColor == 1 ? @"Black" : @"—")];
+            assistStr,
+            gMyColor == 0 ? @"W" : (gMyColor == 1 ? @"B" : @"—")];
         UILabel *subLbl = [self lbl:sub size:13 weight:UIFontWeightSemibold color:[UIColor colorWithWhite:0.75 alpha:1]];
         [_stack addArrangedSubview:subLbl];
         [_stack setCustomSpacing:12 afterView:hdr];
 
         NSString *eco = ecoName();
         if (eco.length) {
-            UILabel *ecoLbl = [self lbl:[NSString stringWithFormat:@"📖 %@", eco]
-                                   size:12 weight:UIFontWeightSemibold
-                                  color:[UIColor colorWithRed:0.55 green:0.75 blue:0.95 alpha:1]];
-            [_stack addArrangedSubview:ecoLbl];
+            UIColor *ecoCol = [UIColor colorWithRed:0.55 green:0.75 blue:0.95 alpha:1];
+            UIImageView *ecoIcon = [[UIImageView alloc] initWithImage:chSymbol(@"book.fill", 12, UIImageSymbolWeightSemibold)];
+            ecoIcon.tintColor = ecoCol;
+            ecoIcon.contentMode = UIViewContentModeScaleAspectFit;
+            [ecoIcon.widthAnchor constraintEqualToConstant:15].active = YES;
+            [ecoIcon.heightAnchor constraintEqualToConstant:15].active = YES;
+            UILabel *ecoLbl = [self lbl:eco size:12 weight:UIFontWeightSemibold color:ecoCol];
+            UIStackView *ecoRow = [[UIStackView alloc] initWithArrangedSubviews:@[ecoIcon, ecoLbl]];
+            ecoRow.axis = UILayoutConstraintAxisHorizontal; ecoRow.spacing = 6; ecoRow.alignment = UIStackViewAlignmentCenter;
+            [_stack addArrangedSubview:ecoRow];
             [_stack setCustomSpacing:10 afterView:subLbl];
         }
 
@@ -1464,12 +1424,29 @@ static void clampGeloToActiveRange(void) {
         [self styleSeg:engSeg];
         [engSeg addTarget:self action:@selector(engSeg:) forControlEvents:UIControlEventValueChanged];
 
-        _eloValue = [self lbl:[NSString stringWithFormat:@"%ld", (long)gElo] size:16 weight:UIFontWeightSemibold color:CH_ACCENT];
+        UISegmentedControl *assistSeg = [[UISegmentedControl alloc] initWithItems:@[@"Auto", @"White", @"Black", @"Both"]];
+        assistSeg.selectedSegmentIndex = MIN(3, MAX(0, (int)gAssistSide));
+        [self styleSeg:assistSeg];
+        [assistSeg addTarget:self action:@selector(assistSeg:) forControlEvents:UIControlEventValueChanged];
+
+        _eloValue = [self lbl:[NSString stringWithFormat:@"%ld", (long)gElo]
+                         size:16 weight:UIFontWeightSemibold color:CH_ACCENT];
+        _eloWarnIcon = [[UIImageView alloc] initWithImage:chSymbol(@"exclamationmark.triangle.fill", 13, UIImageSymbolWeightSemibold)];
+        _eloWarnIcon.tintColor = [UIColor systemOrangeColor];
+        _eloWarnIcon.contentMode = UIViewContentModeScaleAspectFit;
+        [_eloWarnIcon.widthAnchor constraintEqualToConstant:16].active = YES;
+        [_eloWarnIcon.heightAnchor constraintEqualToConstant:16].active = YES;
+        _eloWarnIcon.hidden = !(!gUseMaia && gElo > 1500);
+
         NSString *tierText = gUseMaia
             ? [NSString stringWithFormat:@"%@ · tuned for Maia (%ld–%ld)", eloTierName(gElo), (long)eloLvls[0], (long)eloLvls[eloCnt-1]]
             : eloTierName(gElo);
         _eloTier  = [self lbl:tierText size:12 weight:UIFontWeightRegular color:[UIColor colorWithWhite:0.6 alpha:1]];
         [_eloValue setContentHuggingPriority:1000 forAxis:UILayoutConstraintAxisHorizontal];
+        UIStackView *eloRight = [[UIStackView alloc] initWithArrangedSubviews:@[_eloWarnIcon, _eloValue]];
+        eloRight.axis = UILayoutConstraintAxisHorizontal; eloRight.spacing = 5; eloRight.alignment = UIStackViewAlignmentCenter;
+        [eloRight setContentHuggingPriority:1000 forAxis:UILayoutConstraintAxisHorizontal];
+
         UISlider *elo = [[UISlider alloc] init];
         elo.minimumValue = 0; elo.maximumValue = eloCnt - 1; elo.value = activeEloNearestIndex(gElo);
         elo.minimumTrackTintColor = CH_ACCENT;
@@ -1477,10 +1454,11 @@ static void clampGeloToActiveRange(void) {
         [elo addTarget:self action:@selector(eloDone:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside];
         NSString *strengthTitle = gUseMaia ? @"Strength (Human-like)" : @"Strength (ELO)";
         UIStackView *eloHdr = [[UIStackView alloc] initWithArrangedSubviews:@[
-            [self lbl:strengthTitle size:15 weight:UIFontWeightMedium color:UIColor.whiteColor], _eloValue]];
+            [self lbl:strengthTitle size:15 weight:UIFontWeightMedium color:UIColor.whiteColor], eloRight]];
         eloHdr.axis = UILayoutConstraintAxisHorizontal; eloHdr.distribution = UIStackViewDistributionFill;
         UIStackView *eloCol = [[UIStackView alloc] initWithArrangedSubviews:@[
             [self rowTitle:@"Engine" control:engSeg], [self sep],
+            [self rowTitle:@"Assist Side" control:assistSeg], [self sep],
             eloHdr, [self sliderRow:elo], _eloTier]];
         eloCol.axis = UILayoutConstraintAxisVertical; eloCol.spacing = 8;
         [_stack addArrangedSubview:[self group:eloCol]];
@@ -1524,8 +1502,14 @@ static void clampGeloToActiveRange(void) {
         [swRows addObject:[self rowTitle:@"Eval Labels" control:[self switchOn:gShowEvalLabels sel:@selector(swLabels:)]]];
         [swRows addObject:[self sep]];
         [swRows addObject:[self rowTitle:@"Color by Eval" control:[self switchOn:gArrowEvalColor sel:@selector(swColor:)]]];
+        [swRows addObject:[self sep]];
+        [swRows addObject:[self rowTitle:@"Stalemate Guard" control:[self switchOn:gStalemateGuard sel:@selector(swStalemateGuard:)]]];
+        [swRows addObject:[self lbl:@"Highlights all seen squares when Assistant is paused and opponent has only a King." size:11 weight:UIFontWeightRegular color:[UIColor colorWithWhite:0.5 alpha:1]]];
+        [swRows addObject:[self sep]];
+        [swRows addObject:[self rowTitle:@"Draw Mode" control:[self switchOn:gDrawMode sel:@selector(swDrawMode:)]]];
+        [swRows addObject:[self lbl:@"Drag on board to draw move arrows, or tap squares to highlight." size:11 weight:UIFontWeightRegular color:[UIColor colorWithWhite:0.5 alpha:1]]];
         UIStackView *sw = [[UIStackView alloc] initWithArrangedSubviews:swRows];
-        sw.axis = UILayoutConstraintAxisVertical; sw.spacing = 14;
+        sw.axis = UILayoutConstraintAxisVertical; sw.spacing = 12;
         [_stack addArrangedSubview:[self group:sw]];
 
         // ---- AUTO PLAY ----
@@ -1581,19 +1565,15 @@ static void clampGeloToActiveRange(void) {
         [_stack addArrangedSubview:[self bigBtn:(gEnabled ? @"Pause Assistant" : @"Enable Assistant")
                                           color:(gEnabled ? [UIColor systemRedColor] : CH_ACCENT)
                                             sel:@selector(enableTap)]];
-        UIButton *prefBtn = [self smallBtn:@"⚡ Preferred Settings (Ban-Safe)" sel:@selector(preferredTap)];
+        UIButton *prefBtn = [self smallBtn:@"Ban-Safe Preset" icon:@"checkmark.shield.fill" sel:@selector(preferredTap)];
         prefBtn.backgroundColor = [CH_ACCENT colorWithAlphaComponent:0.25];
         [_stack addArrangedSubview:prefBtn];
         UIStackView *copyRow = [[UIStackView alloc] initWithArrangedSubviews:@[
-            [self smallBtn:@"📋 Copy FEN" sel:@selector(copyFenTap)],
-            [self smallBtn:@"📜 Copy PGN" sel:@selector(pgnTap)]]];
+            [self smallBtn:@"Copy FEN" icon:@"doc.on.doc" sel:@selector(copyFenTap)],
+            [self smallBtn:@"Copy PGN" icon:@"doc.text" sel:@selector(pgnTap)]]];
         copyRow.axis = UILayoutConstraintAxisHorizontal; copyRow.distribution = UIStackViewDistributionFillEqually; copyRow.spacing = 10;
         [_stack addArrangedSubview:copyRow];
-        UIStackView *foot = [[UIStackView alloc] initWithArrangedSubviews:@[
-            [self smallBtn:@"Debug Log" sel:@selector(debugTap)],
-            [self smallBtn:@"Credits" sel:@selector(creditsTap)]]];
-        foot.axis = UILayoutConstraintAxisHorizontal; foot.distribution = UIStackViewDistributionFillEqually; foot.spacing = 10;
-        [_stack addArrangedSubview:foot];
+        [_stack addArrangedSubview:[self smallBtn:@"Debug Log" icon:@"terminal" sel:@selector(debugTap)]];
 
         [_scroll setContentOffset:CGPointZero];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -1611,23 +1591,42 @@ static void clampGeloToActiveRange(void) {
 - (void)eloSlide:(UISlider *)s {
     int i = (int)roundf(s.value); s.value = i;
     NSInteger e = activeEloForIndex(i);
-    _eloValue.text = [NSString stringWithFormat:@"%ld%@", (long)e, (!gUseMaia && e > 1500) ? @" ⚠️" : @""];
-    _eloTier.text = eloTierName(e);
+    _eloValue.text = [NSString stringWithFormat:@"%ld", (long)e];
+    _eloWarnIcon.hidden = !(!gUseMaia && e > 1500);
+    int eloCnt = 0; const NSInteger *eloLvls = activeEloLevels(&eloCnt);
+    _eloTier.text = gUseMaia
+        ? [NSString stringWithFormat:@"%@ · tuned for Maia (%ld–%ld)", eloTierName(e), (long)eloLvls[0], (long)eloLvls[eloCnt - 1]]
+        : eloTierName(e);
 }
 - (void)eloDone:(UISlider *)s {
     gElo = activeEloForIndex((int)roundf(s.value));
-    savePrefs(); gLastFen = nil;
+    savePrefs(); invalidatePositionCache();
     dbg([NSString stringWithFormat:@"ELO set to %ld (%@)", (long)gElo, gUseMaia ? @"maia" : @"stockfish"]);
     if (!gUseMaia && gElo > 1500) {
-        UIAlertController *w = [UIAlertController alertControllerWithTitle:@"⚠️ Ban Risk"
+        UIAlertController *w = [UIAlertController alertControllerWithTitle:@"Ban Risk"
             message:@"Playing above ~1500 strength is much easier for Chess.com's fair-play system to detect and greatly increases your ban risk. Lower ELO is safer."
             preferredStyle:UIAlertControllerStyleAlert];
         [w addAction:[UIAlertAction actionWithTitle:@"I understand" style:UIAlertActionStyleDestructive handler:nil]];
-        [self.window.rootViewController presentViewController:w animated:YES completion:nil];
+        UIViewController *vc = self.window.rootViewController;
+        if (vc && !vc.presentedViewController) [vc presentViewController:w animated:YES completion:nil];
     }
 }
-- (void)evalSeg:(UISegmentedControl *)s { gShowWinPct = (s.selectedSegmentIndex == 1); savePrefs(); redrawArrows(); }
-- (void)arrSeg:(UISegmentedControl *)s { gArrowCount = s.selectedSegmentIndex + 1; savePrefs(); gLastFen = nil; }
+- (void)evalSeg:(UISegmentedControl *)s {
+    gShowWinPct = (s.selectedSegmentIndex == 1);
+    savePrefs();
+    redrawArrows();
+    if (gHasEval) {
+        int dc = effectiveDisplayColor();
+        if (gBarIsMate) {
+            int mUs = (dc == 1) ? -gBarMateWhite : gBarMateWhite;
+            updateFloatBtn([NSString stringWithFormat:@"M%d", abs(mUs)]);
+        } else {
+            double evUs = (dc == 1) ? -gBarWhiteEval : gBarWhiteEval;
+            updateFloatBtn(formatEvalLabel(evUs, NO, 0));
+        }
+    }
+}
+- (void)arrSeg:(UISegmentedControl *)s { gArrowCount = s.selectedSegmentIndex + 1; savePrefs(); invalidatePositionCache(); }
 - (void)thickSeg:(UISegmentedControl *)s {
     gArrowThick = s.selectedSegmentIndex == 0 ? 0.7 : (s.selectedSegmentIndex == 2 ? 1.4 : 1.0);
     savePrefs(); redrawArrows();
@@ -1644,13 +1643,33 @@ static void clampGeloToActiveRange(void) {
 - (void)swAnalysis:(UISwitch *)s { gTrackQuality = s.on; savePrefs(); if (!s.on) resetAccuracy(); [self populate]; }
 - (void)swLabels:(UISwitch *)s { gShowEvalLabels = s.on; savePrefs(); redrawArrows(); }
 - (void)swColor:(UISwitch *)s { gArrowEvalColor = s.on; savePrefs(); redrawArrows(); }
+- (void)swStalemateGuard:(UISwitch *)s {
+    gStalemateGuard = s.on;
+    savePrefs();
+    if (!gStalemateGuard) clearStalemateLayers();
+    else refreshBoardOverlays(gDrawBoard ?: gBoardView, gActiveFen);
+}
+- (void)swDrawMode:(UISwitch *)s {
+    setDrawModeEnabled(s.on);
+    if (s.on) {
+        [self animateOut];
+        showQualityToast(@"Draw Mode On", CH_ACCENT, @"pencil.tip");
+    }
+}
+- (void)assistSeg:(UISegmentedControl *)s {
+    gAssistSide = s.selectedSegmentIndex;
+    savePrefs();
+    clearArrow();
+    invalidatePositionCache();
+    [self populate];
+}
 - (void)engSeg:(UISegmentedControl *)s {
     gUseMaia = (s.selectedSegmentIndex == 1);
     clampGeloToActiveRange();
-    savePrefs(); gLastFen = nil;
+    savePrefs(); invalidatePositionCache();
     if (gUseMaia) ensureMaiaLoaded();
     dbg([NSString stringWithFormat:@"engine: %@ — strength range %@", gUseMaia ? @"MAIA" : @"SF18",
-         gUseMaia ? @"900–2000 (human-like)" : @"400–3500"]);
+         gUseMaia ? @"600–2900 (human-like)" : @"400–3500"]);
     [self populate];
 }
 - (void)swAutoPlay:(UISwitch *)s {
@@ -1702,20 +1721,20 @@ static void clampGeloToActiveRange(void) {
 - (void)pgnTap {
     NSString *pgn = buildPGN();
     if (!pgn.length) {
-        showQualityToast(@"No game moves yet", [UIColor systemOrangeColor]);
+        showQualityToast(@"No game moves yet", [UIColor systemOrangeColor], @"exclamationmark.circle.fill");
         return;
     }
     [UIPasteboard generalPasteboard].string = pgn;
-    showQualityToast(@"📜 PGN copied", CH_ACCENT);
+    showQualityToast(@"PGN Copied", CH_ACCENT, @"doc.text.fill");
 }
 - (void)copyFenTap {
-    NSString *fen = gLastFen;
+    NSString *fen = gLastFen ?: gActiveFen;
     if (!fen.length) {
-        showQualityToast(@"No position yet", [UIColor systemOrangeColor]);
+        showQualityToast(@"No position yet", [UIColor systemOrangeColor], @"exclamationmark.circle.fill");
         return;
     }
     [UIPasteboard generalPasteboard].string = fen;
-    showQualityToast(@"FEN copied", CH_ACCENT);
+    showQualityToast(@"FEN Copied", CH_ACCENT, @"doc.on.doc.fill");
     dbg([NSString stringWithFormat:@"copied FEN: %@", fen]);
 }
 - (void)preferredTap {
@@ -1730,22 +1749,32 @@ static void clampGeloToActiveRange(void) {
     gAutoPlaySecondBest = NO;
     gAutoPlaySecondBestPct = 10;
     gElo          = 1000;
-    gLastFen      = nil;
+    invalidatePositionCache();
     gLastAutoPlayed = nil;
     savePrefs();
+    ensureMaiaLoaded();
     resetAccuracy();
     dbg(@"preset: preferred (ban-safe) applied");
-    showQualityToast(@"⚡ Ban-Safe Preset", CH_ACCENT);
+    showQualityToast(@"Ban-Safe Preset", CH_ACCENT, @"checkmark.shield.fill");
     [self populate];
 }
-- (void)enableTap { gEnabled = !gEnabled; savePrefs(); if (!gEnabled) clearArrow(); [self populate]; }
+- (void)enableTap {
+    gEnabled = !gEnabled;
+    savePrefs();
+    if (!gEnabled) {
+        clearArrow();
+        removeEvalBar();
+        updateFloatBtn(nil);
+        refreshBoardOverlays(gDrawBoard ?: gBoardView, gActiveFen);
+    } else {
+        clearStalemateLayers();
+        invalidatePositionCache();
+    }
+    [self populate];
+}
 - (void)debugTap {
     [self animateOut];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.32 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ showDebugLog(); });
-}
-- (void)creditsTap {
-    [self animateOut];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.32 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ showCredits(); });
 }
 - (void)closeTap { [self animateOut]; }
 
@@ -1765,8 +1794,10 @@ static void clampGeloToActiveRange(void) {
         self.backgroundColor = [UIColor clearColor];
     } completion:^(BOOL f) {
         [self removeFromSuperview];
-        gMenuWin.hidden = YES;
-        [[UIApplication sharedApplication].delegate.window makeKeyWindow];
+        if (!gMenuWin.rootViewController.presentedViewController && gMenuWin.rootViewController.view.subviews.count == 0) {
+            gMenuWin.hidden = YES;
+            [findAppMainWindow() makeKeyWindow];
+        }
     }];
 }
 @end
@@ -1778,35 +1809,66 @@ static void showSettingsMenu(void) {
 static void updateFloatBtn(NSString *text) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gFloatBtn) return;
-        [gFloatBtn setTitle:text forState:UIControlStateNormal];
+        BOOL hasText = text.length > 0;
+        if (hasText) {
+            [gFloatBtn setImage:nil forState:UIControlStateNormal];
+            [gFloatBtn setTitle:text forState:UIControlStateNormal];
+        } else {
+            [gFloatBtn setTitle:nil forState:UIControlStateNormal];
+            [gFloatBtn setImage:chSymbol(@"crown.fill", 17, UIImageSymbolWeightSemibold) forState:UIControlStateNormal];
+            gFloatBtn.tintColor = [UIColor whiteColor];
+        }
 
-        CGFloat w = (text.length > 2) ? 56 : 40;
+        CGFloat w = (hasText && text.length > 2) ? 56 : 40;
         CGFloat h = 32;
         CGRect f = gFloatBtn.frame;
-        gFloatBtn.frame = CGRectMake(f.origin.x, f.origin.y, w, h);
-        gFloatBtn.titleLabel.font = (text.length > 2)
+        CGFloat containerW = gFloatBtn.superview ? gFloatBtn.superview.bounds.size.width : [UIScreen mainScreen].bounds.size.width;
+        CGFloat nx = MIN(f.origin.x, MAX(8.0, containerW - w - 8.0));
+        if (nx < 8.0) nx = 8.0;
+        gFloatBtn.frame = CGRectMake(nx, f.origin.y, w, h);
+        gFloatBtn.titleLabel.font = (hasText && text.length > 2)
             ? [UIFont boldSystemFontOfSize:13]
-            : [UIFont systemFontOfSize:20];
+            : [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
     });
 }
 
-static void showQualityToast(NSString *text, UIColor *color) {
+static void showQualityToast(NSString *text, UIColor *color, NSString *symbolName) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gFloatBtn || !gBtnWin) return;
-        UILabel *toast = [[UILabel alloc] init];
-        toast.text = text;
-        toast.font = [UIFont boldSystemFontOfSize:13];
-        toast.textColor = [UIColor whiteColor];
+        UIView *host = gBtnWin.rootViewController ? gBtnWin.rootViewController.view : gBtnWin;
+
+        UIView *toast = [[UIView alloc] init];
         toast.backgroundColor = [(color ?: [UIColor darkGrayColor]) colorWithAlphaComponent:0.92];
-        toast.textAlignment = NSTextAlignmentCenter;
         toast.layer.cornerRadius = 9;
         toast.clipsToBounds = YES;
-        [toast sizeToFit];
-        CGFloat w = toast.bounds.size.width + 20, h = 24;
+
+        UIImage *sym = chSymbol(symbolName, 12, UIImageSymbolWeightBold);
+        UILabel *lbl = [[UILabel alloc] init];
+        lbl.text = text;
+        lbl.font = [UIFont boldSystemFontOfSize:13];
+        lbl.textColor = [UIColor whiteColor];
+        [lbl sizeToFit];
+
+        CGFloat padX = 10, gap = sym ? 5.0 : 0.0, iconW = sym ? 14.0 : 0.0;
+        CGFloat w = padX * 2 + iconW + gap + lbl.bounds.size.width;
+        CGFloat h = 26;
+        if (sym) {
+            UIImageView *iv = [[UIImageView alloc] initWithImage:sym];
+            iv.tintColor = [UIColor whiteColor];
+            iv.contentMode = UIViewContentModeScaleAspectFit;
+            iv.frame = CGRectMake(padX, (h - 14.0) * 0.5, iconW, 14.0);
+            [toast addSubview:iv];
+        }
+        lbl.frame = CGRectMake(padX + iconW + gap, 0, lbl.bounds.size.width, h);
+        [toast addSubview:lbl];
+
         CGPoint c = gFloatBtn.center;
-        toast.frame = CGRectMake(c.x - w / 2, c.y - 40, w, h);
+        CGFloat maxW = host.bounds.size.width > 0 ? host.bounds.size.width : [UIScreen mainScreen].bounds.size.width;
+        CGFloat tx = MIN(MAX(8.0, c.x - w / 2.0), MAX(8.0, maxW - w - 8.0));
+        CGFloat ty = (c.y - 40.0 >= 24.0) ? (c.y - 40.0) : (c.y + gFloatBtn.bounds.size.height * 0.5 + 8.0);
+        toast.frame = CGRectMake(tx, ty, w, h);
         toast.alpha = 0;
-        [gBtnWin addSubview:toast];
+        [host addSubview:toast];
         [UIView animateWithDuration:0.2 animations:^{ toast.alpha = 1; }];
         [UIView animateWithDuration:0.3 delay:1.6 options:0
             animations:^{ toast.alpha = 0; }
@@ -1836,20 +1898,30 @@ static BOOL isBoardOnScreen(UIView *v) {
 #pragma mark - Eval Bar (horizontal, above board)
 
 static NSMutableArray *gEvalBarLayers = nil;
+static __weak UIView *gEvalBarBoard = nil;
+static CGRect gEvalBarRect = CGRectZero;
+static double gEvalBarFrac = -1;
+static NSString *gEvalBarText = nil;
 
 static void removeEvalBar(void) {
     for (CALayer *l in gEvalBarLayers) [l removeFromSuperlayer];
     [gEvalBarLayers removeAllObjects];
+    gEvalBarBoard = nil;
+    gEvalBarRect = CGRectZero;
+    gEvalBarFrac = -1;
+    gEvalBarText = nil;
 }
 
 static void updateEvalBar(void) {
-    removeEvalBar();
     UIView *board = gDrawBoard ?: gBoardView ?: gBotBoard;
-    if (!gShowEvalBar || !gBarHave || !board || !board.window || !isBoardOnScreen(board)) return;
+    if (!gEnabled || !gShowEvalBar || !gBarHave || !board || !board.window || !isBoardOnScreen(board)) {
+        removeEvalBar();
+        return;
+    }
 
     CGFloat barH = 16;
     CGRect bF = board.bounds;
-    if (bF.size.width < 60) return;
+    if (bF.size.width < 60) { removeEvalBar(); return; }
     BOOL masked = board.layer.masksToBounds;
 
     // horizontal bar sitting above the board, raised by an extra bar-height so
@@ -1868,6 +1940,17 @@ static void updateEvalBar(void) {
         frac = MIN(0.97, MAX(0.03, wp / 100.0));
         txt = [NSString stringWithFormat:@"%+.1f", gBarWhiteEval];
     }
+
+    if (gEvalBarBoard == board &&
+        gEvalBarLayers.count == 3 &&
+        ((CALayer *)gEvalBarLayers.firstObject).superlayer == board.layer &&
+        CGRectEqualToRect(gEvalBarRect, bar) &&
+        fabs(gEvalBarFrac - frac) < 0.001 &&
+        [gEvalBarText isEqualToString:txt]) {
+        return;
+    }
+
+    removeEvalBar();
     UIColor *txtColor = frac >= 0.5 ? UIColor.blackColor : UIColor.whiteColor;
 
     if (!gEvalBarLayers) gEvalBarLayers = [NSMutableArray array];
@@ -1897,26 +1980,566 @@ static void updateEvalBar(void) {
     [board.layer addSublayer:fill];
     [board.layer addSublayer:tl];
     [gEvalBarLayers addObjectsFromArray:@[bg, fill, tl]];
+    gEvalBarBoard = board;
+    gEvalBarRect = bar;
+    gEvalBarFrac = frac;
+    gEvalBarText = [txt copy];
 }
 
 static BOOL detectBoardFlipped(UIView *board) {
     if (gForcedFlip >= 0) return gForcedFlip ? YES : NO;
+    if (!board) return NO;
     @try {
-        SEL flipSel = NSSelectorFromString(@"isFlipped");
-        if ([board respondsToSelector:flipSel]) {
-            typedef BOOL (*BoolGetter)(id, SEL);
-            return ((BoolGetter)objc_msgSend)(board, flipSel) ? YES : NO;
+        NSArray *sels = @[@"isFlipped", @"flipped", @"isBoardFlipped", @"boardFlipped"];
+        for (NSString *sn in sels) {
+            SEL flipSel = NSSelectorFromString(sn);
+            if ([board respondsToSelector:flipSel]) {
+                typedef BOOL (*BoolGetter)(id, SEL);
+                return ((BoolGetter)objc_msgSend)(board, flipSel) ? YES : NO;
+            }
         }
-        Ivar ivar = class_getInstanceVariable([board class], "_flipped");
-        if (!ivar) ivar = class_getInstanceVariable([board class], "isFlipped");
-        if (ivar) {
+        const void *ptr = (__bridge const void *)board;
+        size_t alloc = malloc_size(ptr);
+        const char *ivarNames[] = {"_flipped", "isFlipped", "flipped", "_isFlipped", "boardFlipped"};
+        for (int i = 0; i < 5; i++) {
+            Ivar ivar = class_getInstanceVariable([board class], ivarNames[i]);
+            if (!ivar) continue;
             ptrdiff_t offset = ivar_getOffset(ivar);
-            return *(BOOL *)((char *)(__bridge void *)board + offset) ? YES : NO;
+            if (offset >= 0 && (size_t)offset < alloc) {
+                return (*((const uint8_t *)ptr + offset) & 1) ? YES : NO;
+            }
         }
     } @catch (NSException *e) {
         dbg([NSString stringWithFormat:@"flip detect err: %@", e.reason]);
     }
     return NO;
+}
+
+#pragma mark - Draw Mode & Endgame Stalemate Guard
+
+static NSMutableArray<NSMutableDictionary *> *gUserArrows = nil;
+static NSMutableArray<NSMutableDictionary *> *gUserHighlights = nil;
+static NSMutableArray<CALayer *> *gUserDrawLayers = nil;
+static __weak UIView *gUserDrawBoard = nil;
+static BOOL gUserDrawFlipped = NO;
+static CGRect gUserDrawBounds = CGRectZero;
+static BOOL gUserDrawDirty = NO;
+
+static NSMutableArray<CALayer *> *gStalemateLayers = nil;
+static __weak UIView *gStalemateBoard = nil;
+static NSString *gStalemateFen = nil;
+static int gStalemateColor = -1;
+static BOOL gStalemateFlipped = NO;
+static CGRect gStalemateBounds = CGRectZero;
+
+static UIColor *drawPaletteColor(NSInteger idx) {
+    switch (idx) {
+        case 1:  return [UIColor colorWithRed:0.36 green:0.78 blue:0.38 alpha:1.0]; // Green
+        case 2:  return [UIColor colorWithRed:0.92 green:0.28 blue:0.26 alpha:1.0]; // Red
+        case 3:  return [UIColor colorWithRed:0.22 green:0.60 blue:0.94 alpha:1.0]; // Blue
+        default: return [UIColor colorWithRed:0.98 green:0.62 blue:0.12 alpha:1.0]; // Orange
+    }
+}
+
+static int squareAtPoint(CGPoint pt, CGRect bounds, BOOL flipped) {
+    if (bounds.size.width <= 0 || bounds.size.height <= 0) return -1;
+    int col = (int)floor(pt.x / (bounds.size.width / 8.0));
+    int row = (int)floor(pt.y / (bounds.size.height / 8.0));
+    if (col < 0) col = 0; if (col > 7) col = 7;
+    if (row < 0) row = 0; if (row > 7) row = 7;
+    int file = flipped ? (7 - col) : col;
+    int rank = flipped ? row : (7 - row);
+    return rank * 8 + file;
+}
+
+static CGRect rectForSquare(int sq, CGRect bounds, BOOL flipped) {
+    int file = sq % 8;
+    int rank = sq / 8;
+    CGFloat sqW = bounds.size.width / 8.0;
+    CGFloat sqH = bounds.size.height / 8.0;
+    CGFloat x = (flipped ? (7 - file) : file) * sqW;
+    CGFloat y = (flipped ? rank : (7 - rank)) * sqH;
+    return CGRectMake(x, y, sqW, sqH);
+}
+
+static void renderUserDrawingsOnBoard(UIView *board, BOOL force) {
+    if (!board || !board.window || CGRectIsEmpty(board.bounds)) return;
+    BOOL flipped = detectBoardFlipped(board);
+    BOOL hasAny = (gUserArrows.count > 0 || gUserHighlights.count > 0);
+    if (!hasAny) {
+        for (CALayer *l in gUserDrawLayers) [l removeFromSuperlayer];
+        [gUserDrawLayers removeAllObjects];
+        gUserDrawBoard = nil;
+        gUserDrawDirty = NO;
+        return;
+    }
+    CALayer *first = gUserDrawLayers.firstObject;
+    if (!force && !gUserDrawDirty && first && first.superlayer == board.layer &&
+        gUserDrawBoard == board && gUserDrawFlipped == flipped &&
+        CGRectEqualToRect(gUserDrawBounds, board.bounds)) {
+        return;
+    }
+
+    if (!gUserDrawLayers) gUserDrawLayers = [NSMutableArray array];
+    for (CALayer *l in gUserDrawLayers) [l removeFromSuperlayer];
+    [gUserDrawLayers removeAllObjects];
+
+    CGRect bounds = board.bounds;
+    CGFloat sqSize = bounds.size.width / 8.0;
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+
+    for (NSDictionary *hl in gUserHighlights) {
+        int sq = [hl[@"sq"] intValue];
+        NSInteger cIdx = [hl[@"color"] integerValue];
+        if (sq < 0 || sq > 63) continue;
+        CALayer *tile = [CALayer layer];
+        tile.frame = rectForSquare(sq, bounds, flipped);
+        tile.backgroundColor = [drawPaletteColor(cIdx) colorWithAlphaComponent:0.45].CGColor;
+        tile.zPosition = 9993;
+        [board.layer addSublayer:tile];
+        [gUserDrawLayers addObject:tile];
+    }
+
+    for (NSDictionary *arr in gUserArrows) {
+        int fromSq = [arr[@"from"] intValue];
+        int toSq = [arr[@"to"] intValue];
+        NSInteger cIdx = [arr[@"color"] integerValue];
+        if (fromSq < 0 || fromSq > 63 || toSq < 0 || toSq > 63 || fromSq == toSq) continue;
+        CGPoint p1 = squareToPoint(fromSq, bounds, flipped);
+        CGPoint p2 = squareToPoint(toSq, bounds, flipped);
+        UIBezierPath *path = arrowPath(p1, p2, sqSize * 0.42, sqSize * 0.60, sqSize * 0.22);
+        if (!path) continue;
+        UIColor *col = drawPaletteColor(cIdx);
+        CAShapeLayer *sl = [CAShapeLayer layer];
+        sl.path = path.CGPath;
+        sl.fillColor = [col colorWithAlphaComponent:0.82].CGColor;
+        sl.strokeColor = [UIColor colorWithWhite:0.08 alpha:0.45].CGColor;
+        sl.lineWidth = 1.25;
+        sl.zPosition = 9994;
+        [board.layer addSublayer:sl];
+        [gUserDrawLayers addObject:sl];
+    }
+
+    [CATransaction commit];
+    gUserDrawBoard = board;
+    gUserDrawFlipped = flipped;
+    gUserDrawBounds = bounds;
+    gUserDrawDirty = NO;
+}
+
+@interface CHDrawOverlayView : UIView {
+    int _dragStartSq;
+    int _dragCurSq;
+    BOOL _isDragging;
+    CAShapeLayer *_previewLayer;
+}
+@end
+
+@implementation CHDrawOverlayView
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        self.backgroundColor = [UIColor clearColor];
+        self.opaque = NO;
+        self.multipleTouchEnabled = NO;
+        self.exclusiveTouch = YES;
+        _dragStartSq = -1;
+        _dragCurSq = -1;
+        _previewLayer = [CAShapeLayer layer];
+        _previewLayer.zPosition = 9995;
+        [self.layer addSublayer:_previewLayer];
+    }
+    return self;
+}
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (!gDrawMode) return nil;
+    return [super hitTest:point withEvent:event];
+}
+- (void)updatePreview {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (!_isDragging || _dragStartSq < 0 || _dragCurSq < 0 || _dragStartSq == _dragCurSq || !self.superview) {
+        _previewLayer.path = nil;
+        [CATransaction commit];
+        return;
+    }
+    BOOL flipped = detectBoardFlipped(self.superview);
+    CGFloat sqSize = self.bounds.size.width / 8.0;
+    CGPoint p1 = squareToPoint(_dragStartSq, self.bounds, flipped);
+    CGPoint p2 = squareToPoint(_dragCurSq, self.bounds, flipped);
+    UIBezierPath *path = arrowPath(p1, p2, sqSize * 0.42, sqSize * 0.60, sqSize * 0.22);
+    _previewLayer.path = path ? path.CGPath : nil;
+    _previewLayer.fillColor = [drawPaletteColor(gDrawColorIdx) colorWithAlphaComponent:0.65].CGColor;
+    _previewLayer.strokeColor = [UIColor colorWithWhite:0.08 alpha:0.35].CGColor;
+    _previewLayer.lineWidth = 1.25;
+    [CATransaction commit];
+}
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (!gDrawMode || !self.superview) return;
+    UITouch *t = [touches anyObject];
+    CGPoint pt = [t locationInView:self];
+    BOOL flipped = detectBoardFlipped(self.superview);
+    _dragStartSq = squareAtPoint(pt, self.bounds, flipped);
+    _dragCurSq = _dragStartSq;
+    _isDragging = (_dragStartSq >= 0);
+    [self updatePreview];
+}
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (!_isDragging || !self.superview) return;
+    UITouch *t = [touches anyObject];
+    CGPoint pt = [t locationInView:self];
+    BOOL flipped = detectBoardFlipped(self.superview);
+    int sq = squareAtPoint(pt, self.bounds, flipped);
+    if (sq >= 0 && sq != _dragCurSq) {
+        _dragCurSq = sq;
+        [self updatePreview];
+    }
+}
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (!_isDragging) return;
+    int startSq = _dragStartSq;
+    int endSq = _dragCurSq;
+    _isDragging = NO;
+    _dragStartSq = -1;
+    _dragCurSq = -1;
+    [self updatePreview];
+    if (startSq < 0 || endSq < 0 || !self.superview) return;
+
+    if (!gUserArrows) gUserArrows = [NSMutableArray array];
+    if (!gUserHighlights) gUserHighlights = [NSMutableArray array];
+
+    if (startSq == endSq) {
+        NSInteger found = NSNotFound;
+        for (NSUInteger i = 0; i < gUserHighlights.count; i++) {
+            if ([gUserHighlights[i][@"sq"] intValue] == startSq) { found = (NSInteger)i; break; }
+        }
+        if (found != NSNotFound) {
+            if ([gUserHighlights[found][@"color"] integerValue] == gDrawColorIdx)
+                [gUserHighlights removeObjectAtIndex:found];
+            else
+                gUserHighlights[found][@"color"] = @(gDrawColorIdx);
+        } else {
+            [gUserHighlights addObject:[@{@"sq": @(startSq), @"color": @(gDrawColorIdx), @"kind": @"hl"} mutableCopy]];
+        }
+    } else {
+        NSInteger found = NSNotFound;
+        for (NSUInteger i = 0; i < gUserArrows.count; i++) {
+            if ([gUserArrows[i][@"from"] intValue] == startSq &&
+                [gUserArrows[i][@"to"] intValue] == endSq) { found = (NSInteger)i; break; }
+        }
+        if (found != NSNotFound) {
+            if ([gUserArrows[found][@"color"] integerValue] == gDrawColorIdx)
+                [gUserArrows removeObjectAtIndex:found];
+            else
+                gUserArrows[found][@"color"] = @(gDrawColorIdx);
+        } else {
+            [gUserArrows addObject:[@{@"from": @(startSq), @"to": @(endSq), @"color": @(gDrawColorIdx), @"kind": @"arr"} mutableCopy]];
+        }
+    }
+    gUserDrawDirty = YES;
+    renderUserDrawingsOnBoard(self.superview, YES);
+}
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    _isDragging = NO;
+    _dragStartSq = -1;
+    _dragCurSq = -1;
+    [self updatePreview];
+}
+@end
+
+static CHDrawOverlayView *gDrawOverlay = nil;
+static NSMutableArray<UIButton *> *gDrawColorBtns = nil;
+
+@interface CHDrawToolbarHandler : NSObject
++ (void)colorTap:(UIButton *)btn;
++ (void)undoTap;
++ (void)clearTap;
++ (void)doneTap;
++ (void)pan:(UIPanGestureRecognizer *)pan;
+@end
+
+static void refreshDrawColorButtons(void) {
+    for (NSUInteger i = 0; i < gDrawColorBtns.count; i++) {
+        UIButton *b = gDrawColorBtns[i];
+        BOOL sel = ((NSInteger)i == gDrawColorIdx);
+        b.layer.borderWidth = sel ? 2.5 : 1.0;
+        b.layer.borderColor = sel ? [UIColor whiteColor].CGColor : [UIColor colorWithWhite:1 alpha:0.3].CGColor;
+        b.transform = sel ? CGAffineTransformMakeScale(1.12, 1.12) : CGAffineTransformIdentity;
+    }
+}
+
+@implementation CHDrawToolbarHandler
++ (void)colorTap:(UIButton *)btn {
+    gDrawColorIdx = btn.tag;
+    refreshDrawColorButtons();
+}
++ (void)undoTap {
+    if (gUserArrows.count > 0) {
+        [gUserArrows removeLastObject];
+    } else if (gUserHighlights.count > 0) {
+        [gUserHighlights removeLastObject];
+    }
+    gUserDrawDirty = YES;
+    UIView *b = gDrawBoard ?: gBoardView;
+    if (b) renderUserDrawingsOnBoard(b, YES);
+}
++ (void)clearTap {
+    [gUserArrows removeAllObjects];
+    [gUserHighlights removeAllObjects];
+    gUserDrawDirty = YES;
+    UIView *b = gDrawBoard ?: gBoardView;
+    if (b) renderUserDrawingsOnBoard(b, YES);
+}
++ (void)doneTap {
+    setDrawModeEnabled(NO);
+}
++ (void)pan:(UIPanGestureRecognizer *)pan {
+    UIView *bar = pan.view;
+    UIView *container = bar.superview;
+    if (!bar || !container) return;
+    CGPoint tr = [pan translationInView:container];
+    CGFloat hw = bar.bounds.size.width * 0.5;
+    CGFloat hh = bar.bounds.size.height * 0.5;
+    CGFloat minX = hw + 8.0, maxX = MAX(minX, container.bounds.size.width - hw - 8.0);
+    CGFloat minY = hh + 24.0, maxY = MAX(minY, container.bounds.size.height - hh - 24.0);
+    bar.center = CGPointMake(MIN(maxX, MAX(minX, bar.center.x + tr.x)),
+                             MIN(maxY, MAX(minY, bar.center.y + tr.y)));
+    [pan setTranslation:CGPointZero inView:container];
+}
+@end
+
+static void ensureDrawToolbarVisible(BOOL visible) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!visible) {
+            if (gDrawToolbarWin) gDrawToolbarWin.hidden = YES;
+            return;
+        }
+        if (!gDrawToolbarWin) {
+            UIWindowScene *activeScene = nil;
+            if (@available(iOS 13, *)) {
+                for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
+                    if (sc.activationState == UISceneActivationStateForegroundActive &&
+                        [sc isKindOfClass:[UIWindowScene class]]) {
+                        activeScene = (UIWindowScene *)sc;
+                        break;
+                    }
+                }
+            }
+            if (@available(iOS 13, *)) {
+                if (activeScene) gDrawToolbarWin = [[UIWindow alloc] initWithWindowScene:activeScene];
+            }
+            if (!gDrawToolbarWin) gDrawToolbarWin = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+            gDrawToolbarWin.windowLevel = UIWindowLevelAlert + 2;
+            gDrawToolbarWin.backgroundColor = [UIColor clearColor];
+            gDrawToolbarWin.rootViewController = [[UIViewController alloc] init];
+            gDrawToolbarWin.rootViewController.view.backgroundColor = [UIColor clearColor];
+
+            CGFloat barW = 282, barH = 44;
+            CGFloat sw = gDrawToolbarWin.bounds.size.width > 0 ? gDrawToolbarWin.bounds.size.width : [UIScreen mainScreen].bounds.size.width;
+            CGFloat sh = gDrawToolbarWin.bounds.size.height > 0 ? gDrawToolbarWin.bounds.size.height : [UIScreen mainScreen].bounds.size.height;
+            UIView *bar = [[UIView alloc] initWithFrame:CGRectMake((sw - barW) * 0.5, MAX(48.0, sh * 0.10), barW, barH)];
+            bar.backgroundColor = [UIColor colorWithRed:0.12 green:0.13 blue:0.15 alpha:0.92];
+            bar.layer.cornerRadius = 14;
+            bar.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.16].CGColor;
+            bar.layer.borderWidth = 1;
+            bar.layer.shadowColor = [UIColor blackColor].CGColor;
+            bar.layer.shadowOpacity = 0.35;
+            bar.layer.shadowRadius = 8;
+            bar.layer.shadowOffset = CGSizeMake(0, 3);
+
+            UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:[CHDrawToolbarHandler class] action:@selector(pan:)];
+            [bar addGestureRecognizer:pan];
+
+            gDrawColorBtns = [NSMutableArray array];
+            CGFloat x = 10;
+            for (NSInteger i = 0; i < 4; i++) {
+                UIButton *cb = [UIButton buttonWithType:UIButtonTypeCustom];
+                cb.frame = CGRectMake(x, 10, 24, 24);
+                cb.layer.cornerRadius = 12;
+                cb.backgroundColor = drawPaletteColor(i);
+                cb.tag = i;
+                [cb addTarget:[CHDrawToolbarHandler class] action:@selector(colorTap:) forControlEvents:UIControlEventTouchUpInside];
+                [bar addSubview:cb];
+                [gDrawColorBtns addObject:cb];
+                x += 31;
+            }
+
+            UIView *div = [[UIView alloc] initWithFrame:CGRectMake(x + 2, 10, 1, 24)];
+            div.backgroundColor = [UIColor colorWithWhite:1 alpha:0.15];
+            [bar addSubview:div];
+            x += 10;
+
+            UIButton *undoBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+            undoBtn.frame = CGRectMake(x, 6, 34, 32);
+            [undoBtn setImage:chSymbol(@"arrow.uturn.backward", 15, UIImageSymbolWeightSemibold) forState:UIControlStateNormal];
+            undoBtn.tintColor = [UIColor whiteColor];
+            [undoBtn addTarget:[CHDrawToolbarHandler class] action:@selector(undoTap) forControlEvents:UIControlEventTouchUpInside];
+            [bar addSubview:undoBtn];
+            x += 36;
+
+            UIButton *clearBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+            clearBtn.frame = CGRectMake(x, 6, 34, 32);
+            [clearBtn setImage:chSymbol(@"trash", 15, UIImageSymbolWeightSemibold) forState:UIControlStateNormal];
+            clearBtn.tintColor = [UIColor systemRedColor];
+            [clearBtn addTarget:[CHDrawToolbarHandler class] action:@selector(clearTap) forControlEvents:UIControlEventTouchUpInside];
+            [bar addSubview:clearBtn];
+            x += 40;
+
+            UIButton *doneBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+            doneBtn.frame = CGRectMake(x, 7, barW - x - 8, 30);
+            doneBtn.backgroundColor = CH_ACCENT;
+            doneBtn.layer.cornerRadius = 9;
+            [doneBtn setTitle:@"Done" forState:UIControlStateNormal];
+            [doneBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+            doneBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+            [doneBtn addTarget:[CHDrawToolbarHandler class] action:@selector(doneTap) forControlEvents:UIControlEventTouchUpInside];
+            [bar addSubview:doneBtn];
+
+            [gDrawToolbarWin.rootViewController.view addSubview:bar];
+            gDrawToolbarView = bar;
+        }
+        refreshDrawColorButtons();
+        gDrawToolbarWin.hidden = NO;
+    });
+}
+
+static void syncDrawOverlayOnBoard(UIView *board) {
+    if (!board || !board.window || CGRectIsEmpty(board.bounds)) return;
+    if (!gDrawMode) {
+        if (gDrawOverlay) {
+            gDrawOverlay.userInteractionEnabled = NO;
+            gDrawOverlay.hidden = YES;
+        }
+        return;
+    }
+    if (!gDrawOverlay) {
+        gDrawOverlay = [[CHDrawOverlayView alloc] initWithFrame:board.bounds];
+        gDrawOverlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    }
+    if (gDrawOverlay.superview != board) {
+        [gDrawOverlay removeFromSuperview];
+        gDrawOverlay.frame = board.bounds;
+        [board addSubview:gDrawOverlay];
+    } else if (!CGRectEqualToRect(gDrawOverlay.frame, board.bounds)) {
+        gDrawOverlay.frame = board.bounds;
+    }
+    gDrawOverlay.hidden = NO;
+    gDrawOverlay.userInteractionEnabled = YES;
+    [board bringSubviewToFront:gDrawOverlay];
+}
+
+static void setDrawModeEnabled(BOOL enabled) {
+    gDrawMode = enabled;
+    ensureDrawToolbarVisible(enabled);
+    UIView *b = gDrawBoard ?: gBoardView;
+    if (b) syncDrawOverlayOnBoard(b);
+}
+
+static void clearStalemateLayers(void) {
+    if (gStalemateLayers) {
+        for (CALayer *l in gStalemateLayers) [l removeFromSuperlayer];
+        [gStalemateLayers removeAllObjects];
+    }
+    gStalemateBoard = nil;
+    gStalemateFen = nil;
+    gStalemateColor = -1;
+    gStalemateBounds = CGRectZero;
+}
+
+static int resolveStalemateEndgameColor(NSString *fen) {
+    if (!fen.length) return -1;
+    NSString *place = [[fen componentsSeparatedByString:@" "] firstObject];
+    int wk = 0, bk = 0, wOther = 0, bOther = 0;
+    for (NSUInteger i = 0; i < place.length; i++) {
+        unichar ch = [place characterAtIndex:i];
+        if (ch == 'K') wk++;
+        else if (ch == 'k') bk++;
+        else if (ch == 'P' || ch == 'N' || ch == 'B' || ch == 'R' || ch == 'Q') wOther++;
+        else if (ch == 'p' || ch == 'n' || ch == 'b' || ch == 'r' || ch == 'q') bOther++;
+    }
+    if (wk != 1 || bk != 1) return -1;
+
+    if (gMyColor == 0) return (bOther == 0 && wOther > 0) ? 0 : -1;
+    if (gMyColor == 1) return (wOther == 0 && bOther > 0) ? 1 : -1;
+
+    if (gAssistSide == 1) return (bOther == 0 && wOther > 0) ? 0 : -1;
+    if (gAssistSide == 2) return (wOther == 0 && bOther > 0) ? 1 : -1;
+
+    if (bOther == 0 && wOther > 0) return 0;
+    if (wOther == 0 && bOther > 0) return 1;
+    return -1;
+}
+
+static void updateStalemateGuardOnBoard(UIView *board, NSString *fen) {
+    if (gEnabled || !gStalemateGuard || !board || !board.window || !isBoardOnScreen(board) || CGRectIsEmpty(board.bounds)) {
+        clearStalemateLayers();
+        return;
+    }
+    int myCol = resolveStalemateEndgameColor(fen);
+    if (myCol < 0) {
+        clearStalemateLayers();
+        return;
+    }
+    BOOL flipped = detectBoardFlipped(board);
+    CALayer *first = gStalemateLayers.firstObject;
+    if (first && first.superlayer == board.layer &&
+        gStalemateBoard == board &&
+        gStalemateColor == myCol &&
+        gStalemateFlipped == flipped &&
+        [gStalemateFen isEqualToString:fen] &&
+        CGRectEqualToRect(gStalemateBounds, board.bounds)) {
+        return;
+    }
+
+    uint8_t seen64[64];
+    memset(seen64, 0, sizeof(seen64));
+    if (!StockfishSeenSquares([fen UTF8String], myCol, seen64)) {
+        clearStalemateLayers();
+        return;
+    }
+
+    clearStalemateLayers();
+    if (!gStalemateLayers) gStalemateLayers = [NSMutableArray array];
+
+    UIBezierPath *combined = [UIBezierPath bezierPath];
+    CGRect bounds = board.bounds;
+    int count = 0;
+    for (int sq = 0; sq < 64; sq++) {
+        if (!seen64[sq]) continue;
+        CGRect r = CGRectInset(rectForSquare(sq, bounds, flipped), 1.0, 1.0);
+        [combined appendPath:[UIBezierPath bezierPathWithRect:r]];
+        count++;
+    }
+    if (count == 0) return;
+
+    CAShapeLayer *layer = [CAShapeLayer layer];
+    layer.path = combined.CGPath;
+    layer.fillColor = [[UIColor systemRedColor] colorWithAlphaComponent:0.26].CGColor;
+    layer.strokeColor = [[UIColor systemRedColor] colorWithAlphaComponent:0.50].CGColor;
+    layer.lineWidth = 1.0;
+    layer.zPosition = 9990;
+    [board.layer addSublayer:layer];
+    [gStalemateLayers addObject:layer];
+
+    gStalemateBoard = board;
+    gStalemateFen = [fen copy];
+    gStalemateColor = myCol;
+    gStalemateFlipped = flipped;
+    gStalemateBounds = bounds;
+}
+
+static void refreshBoardOverlays(UIView *board, NSString *fen) {
+    if (!board || !board.window) return;
+    if (gEnabled) {
+        clearStalemateLayers();
+        reassertArrow(board);
+        updateEvalBar();
+    } else {
+        updateStalemateGuardOnBoard(board, fen);
+    }
+    syncDrawOverlayOnBoard(board);
+    renderUserDrawingsOnBoard(board, NO);
 }
 
 #pragma mark - Auto Play (synthetic touches)
@@ -2012,7 +2635,7 @@ static void chSetKvc(id obj, NSString *key, id val) {
     }
 }
 
-static void chFakeTouchFire(CGPoint ptInWin, UIWindow *win, UITouchPhase phase) {
+static UIView *chFakeTouchFire(CGPoint ptInWin, UIWindow *win, UITouchPhase phase, UIView *existingTarget) {
     @try {
         UITouch *touch = chAcquireFakeTouch();
         chSetKvc(touch, @"_phase", @(phase));
@@ -2021,7 +2644,7 @@ static void chFakeTouchFire(CGPoint ptInWin, UIWindow *win, UITouchPhase phase) 
         chSetKvc(touch, @"_timestamp", @(NSDate.date.timeIntervalSince1970));
         chSetKvc(touch, @"_window", win);
 
-        UIView *target = [win hitTest:ptInWin withEvent:nil] ?: win;
+        UIView *target = existingTarget ?: ([win hitTest:ptInWin withEvent:nil] ?: win);
         chSetKvc(touch, @"_view", target);
 
         static UIEvent *sCarrierEvent = nil;
@@ -2043,8 +2666,10 @@ static void chFakeTouchFire(CGPoint ptInWin, UIWindow *win, UITouchPhase phase) 
                 [target touchesEnded:touches withEvent:sCarrierEvent];
                 break;
         }
+        return target;
     } @catch (NSException *e) {
         dbg([NSString stringWithFormat:@"autoplay touch err: %@", e.reason]);
+        return nil;
     }
 }
 
@@ -2082,20 +2707,22 @@ static BOOL playMoveOnBoard(NSString *uci, NSString *fenSnap, UIView *preferredB
     }
 
     dbg([NSString stringWithFormat:@"autoplay: %@", uci]);
-    showQualityToast(@"▶ Auto Play", CH_ACCENT);
+    showQualityToast(@"Auto Play", CH_ACCENT, @"play.circle.fill");
 
-    chFakeTouchFire(fromWin, win, UITouchPhaseBegan);
+    UIView *t1 = chFakeTouchFire(fromWin, win, UITouchPhaseBegan, nil);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.03 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        chFakeTouchFire(fromWin, win, UITouchPhaseEnded);
+        chFakeTouchFire(fromWin, win, UITouchPhaseEnded, t1);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.09 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            chFakeTouchFire(toWin, win, UITouchPhaseBegan);
+            if (!gEnabled || !gAutoPlay || board.window != win) return;
+            UIView *t2 = chFakeTouchFire(toWin, win, UITouchPhaseBegan, nil);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.03 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                chFakeTouchFire(toWin, win, UITouchPhaseEnded);
+                chFakeTouchFire(toWin, win, UITouchPhaseEnded, t2);
                 if (promo) {
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                        chFakeTouchFire(promoWin, win, UITouchPhaseBegan);
+                        if (!gEnabled || !gAutoPlay || board.window != win) return;
+                        UIView *t3 = chFakeTouchFire(promoWin, win, UITouchPhaseBegan, nil);
                         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.03 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                            chFakeTouchFire(promoWin, win, UITouchPhaseEnded);
+                            chFakeTouchFire(promoWin, win, UITouchPhaseEnded, t3);
                         });
                     });
                 }
@@ -2103,6 +2730,24 @@ static BOOL playMoveOnBoard(NSString *uci, NSString *fenSnap, UIView *preferredB
         });
     });
     return YES;
+}
+
+static void scheduleAutoPlayAttempt(NSString *chosen, NSString *fenSnap, int snapSide,
+                                    UIView *preferredBoard, double delay, int retries) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (!gAutoPlay || !gEnabled) return;
+        if (![fenSnap isEqualToString:gLastFen]) return;
+        if ([fenSnap isEqualToString:gLastAutoPlayed]) return;
+        if (gMyColor < 0 || snapSide != gMyColor) return;
+        if (playMoveOnBoard(chosen, fenSnap, preferredBoard)) {
+            gLastAutoPlayed = [fenSnap copy];
+            return;
+        }
+        if (retries + 1 < 15) {
+            scheduleAutoPlayAttempt(chosen, fenSnap, snapSide, preferredBoard, 0.12, retries + 1);
+        }
+    });
 }
 
 static void tryAutoPlay(NSString *bestmove, NSString *altMove, NSString *fenSnap, UIView *preferredBoard) {
@@ -2130,49 +2775,33 @@ static void tryAutoPlay(NSString *bestmove, NSString *altMove, NSString *fenSnap
     if (delay < 0.0) delay = 0.0;
     if (delay > 6.0) delay = 6.0;
 
-    __block int retries = 0;
-    __block void (^attempt)(void) = nil;
-    __weak void (^weakAttempt)(void) = nil;
-    attempt = ^{
-        if (!gAutoPlay || !gEnabled) return;
-        if (![fenSnap isEqualToString:gLastFen]) return;
-        if ([fenSnap isEqualToString:gLastAutoPlayed]) return;
-        if (gMyColor < 0 || snapSide != gMyColor) return;
-        if (playMoveOnBoard(chosen, fenSnap, preferredBoard)) {
-            gLastAutoPlayed = [fenSnap copy];
-            return;
-        }
-        retries++;
-        if (retries < 15) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), weakAttempt);
-        }
-    };
-    weakAttempt = attempt;
-
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), weakAttempt);
+    scheduleAutoPlayAttempt(chosen, fenSnap, snapSide, preferredBoard, delay, 0);
 }
 
-static void applyEngineResult(NSString *bestmove, NSArray *extraMoves, BOOL isMate, int mateIn,
-                              double rawEval, UIView *drawBoard) {
+static void applyEngineResult(NSString *bestmove, BOOL bmIsMate, int bmMateWhite, double bmRawWhite,
+                              NSArray *extraMoves, BOOL posIsMate, int posMateWhite,
+                              double posRawWhite, UIView *drawBoard) {
+    if (!gEnabled) return;
 
-    double evalForUs = rawEval;
-    if (gMyColor == 1) evalForUs = -rawEval;
-    if (isMate && gMyColor == 1) mateIn = -mateIn;
+    int dispColor = effectiveDisplayColor();
+    double evalForUs = (dispColor == 1) ? -posRawWhite : posRawWhite;
+    int mateIn = (dispColor == 1) ? -posMateWhite : posMateWhite;
 
-    gLastEval = isMate ? (mateIn > 0 ? 999 : -999) : evalForUs;
+    double bmEvalForUs = (dispColor == 1) ? -bmRawWhite : bmRawWhite;
+    int bmMateIn = (dispColor == 1) ? -bmMateWhite : bmMateWhite;
+
+    gLastEval = posIsMate ? (mateIn > 0 ? 999 : -999) : evalForUs;
     gHasEval = YES;
 
     // eval bar data (white perspective)
-    gBarWhiteEval = rawEval;
-    gBarIsMate = isMate;
-    gBarMateWhite = isMate ? ((gMyColor == 1) ? -mateIn : mateIn) : 0;
+    gBarWhiteEval = posRawWhite;
+    gBarIsMate = posIsMate;
+    gBarMateWhite = posIsMate ? posMateWhite : 0;
     gBarHave = YES;
 
     NSString *evalStr = @"";
-    NSString *btnText = @"♟";
-    if (isMate) {
+    NSString *btnText = nil;
+    if (posIsMate) {
         evalStr = [NSString stringWithFormat:@" M%d", abs(mateIn)];
         btnText = [NSString stringWithFormat:@"M%d", abs(mateIn)];
     } else if (gShowWinPct) {
@@ -2196,15 +2825,18 @@ static void applyEngineResult(NSString *bestmove, NSArray *extraMoves, BOOL isMa
     if (!board || !board.window) board = gDrawBoard ?: gBoardView;
     if (board) {
         BOOL flipped = detectBoardFlipped(board);
-        double arrowEval = isMate ? (mateIn > 0 ? 99 : -99) : evalForUs;
+        double arrowEval = bmIsMate ? (bmMateIn > 0 ? 99 : -99) : bmEvalForUs;
         NSMutableArray *arrows = [NSMutableArray array];
         [arrows addObject:@{@"move": bestmove, @"eval": @(arrowEval), @"rank": @0,
-                            @"label": formatEvalLabel(evalForUs, isMate, mateIn)}];
+                            @"label": formatEvalLabel(bmEvalForUs, bmIsMate, bmMateIn),
+                            @"rawEvalUs": @(bmEvalForUs), @"isMate": @(bmIsMate), @"mateIn": @(bmMateIn)}];
         int rank = 1;
         for (NSDictionary *c in extraMoves) {
             if (rank >= gArrowCount) break;
-            [arrows addObject:@{@"move": c[@"move"], @"eval": @(arrowEval), @"rank": @(rank),
-                                @"label": c[@"label"] ?: @""}];
+            NSMutableDictionary *entry = [c mutableCopy];
+            entry[@"eval"] = @(arrowEval);
+            entry[@"rank"] = @(rank);
+            [arrows addObject:entry];
             rank++;
         }
         drawArrowsOnBoard(arrows, board, flipped);
@@ -2413,10 +3045,13 @@ static int humanizedPickIndex(const EngineLine *lines, int count, int elo) {
 
 static void fetchMove(NSString *fen) {
     if (!gEnabled || !fen.length) return;
+    if ([fen isEqualToString:gLastFen]) return;
     if (!fenHasBothKings(fen)) return;
     if (!StockfishFenLegal([fen UTF8String])) { dbg(@"skip illegal pos"); return; }
-    if (isInitialStartFEN(fen)) gLastAutoPlayed = nil;
-    if ([fen isEqualToString:gLastFen]) return;
+    if (isInitialStartFEN(fen)) {
+        gLastAutoPlayed = nil;
+        if ([fen hasSuffix:@" 0 1"] && gAccCount > 0) resetAccuracy();
+    }
 
     if (gFetching && gLastFetch && [[NSDate date] timeIntervalSinceDate:gLastFetch] > 5.0) {
         gFetching = NO;
@@ -2427,9 +3062,9 @@ static void fetchMove(NSString *fen) {
     gFetching = YES;
     gLastFetch = [NSDate date];
     NSString *snap = [fen copy];
+    uint64_t epoch = gGameEpoch;
 
-    __block UIView *drawBoard = gDrawBoard ?: gBoardView;
-
+    UIView *drawBoard = gDrawBoard ?: gBoardView;
     BOOL stmWhite = ([fen rangeOfString:@" w "].location != NSNotFound);
 
     if (gUseMaia) ensureMaiaLoaded();
@@ -2443,10 +3078,12 @@ static void fetchMove(NSString *fen) {
                 NSMutableArray *extras = [NSMutableArray array];
                 for (int i = 1; i < r.count && i < gArrowCount; i++) {
                     [extras addObject:@{@"move": [NSString stringWithUTF8String:r.moves[i]],
-                                        @"label": [NSString stringWithFormat:@"%.0f%%", r.policy[i] * 100.0]}];
+                                        @"label": [NSString stringWithFormat:@"%.0f%%", r.policy[i] * 100.0],
+                                        @"isPolicy": @YES}];
                 }
                 dispatch_async(dispatch_get_main_queue(), ^{
                     gFetching = NO;
+                    if (!gEnabled) { gPendingFen = nil; return; }
                     if (gPendingFen && ![gPendingFen isEqualToString:gLastFen]) {
                         NSString *next = [gPendingFen copy];
                         gPendingFen = nil;
@@ -2456,14 +3093,14 @@ static void fetchMove(NSString *fen) {
                     }
                     if (![snap isEqualToString:gLastFen]) { dbg(@"stale resp"); return; }
                     if (!bm.length) { dbg(@"maia no move"); return; }
-                    applyEngineResult(bm, extras, NO, 0, rawWhite, drawBoard);
+                    applyEngineResult(bm, NO, 0, rawWhite, extras, NO, 0, rawWhite, drawBoard);
                 });
             });
         });
 
         if (gTrackQuality) {
             NSInteger gdepth = MAX(14, eloToDepth(gElo));
-            EngineGo([fen UTF8String], (int)gdepth, (int)gElo, 2,
+            EngineGo([fen UTF8String], (int)gdepth, 3500, 2,
                      ^(const EngineLine *lines, int count) {
                 BOOL hasScore = (count > 0) ? lines[0].hasScore : NO;
                 BOOL lmate = (count > 0) ? lines[0].isMate : NO;
@@ -2480,6 +3117,7 @@ static void fetchMove(NSString *fen) {
                     else { double cp = lscore / 100.0; rawWhite = stmWhite ? cp : -cp; }
                 }
                 dispatch_async(dispatch_get_main_queue(), ^{
+                    if (!gTrackQuality || epoch != gGameEpoch) return;
                     noteUserEval(snap, mate ? 0 : rawWhite, !mate && hasScore, secondWhite, have2nd);
                 });
             });
@@ -2494,29 +3132,41 @@ static void fetchMove(NSString *fen) {
     int multipv = gTrackQuality ? MAX((int)gArrowCount, 2) : (int)gArrowCount;
     if (gElo < 1600) multipv = MAX(multipv, 8);
     else if (gElo < 2000) multipv = MAX(multipv, 4);
-    EngineGo([fen UTF8String], (int)depth, (int)gElo, multipv,
+    NSInteger reqElo = gElo;
+    EngineGo([fen UTF8String], (int)depth, (int)reqElo, multipv,
              ^(const EngineLine *lines, int count) {
 
-        int pick = (count > 0) ? humanizedPickIndex(lines, count, (int)gElo) : 0;
+        int pick = 0;
+        if (count > 0) {
+            if (reqElo < 2000) {
+                pick = humanizedPickIndex(lines, count, (int)reqElo);
+            } else if (reqElo < 3190) {
+                for (int i = 0; i < count; i++) {
+                    if (lines[i].isEngineBest) { pick = i; break; }
+                }
+            }
+        }
         if (pick > 0) dbg([NSString stringWithFormat:@"humanized: played #%d of %d", pick + 1, count]);
         NSString *bm = (count > 0) ? [NSString stringWithUTF8String:lines[pick].move] : nil;
+
         BOOL hasScore = (count > 0) ? lines[0].hasScore : NO;
         BOOL lmate = (count > 0) ? lines[0].isMate : NO;
         int  lscore = (count > 0) ? lines[0].score : 0;
 
-        int myColor = gMyColor;
-        NSMutableArray *extras = [NSMutableArray array];
+        BOOL bmHasScore = (count > 0) ? lines[pick].hasScore : NO;
+        BOOL bmMate = (count > 0) ? lines[pick].isMate : NO;
+        int  bmScore = (count > 0) ? lines[pick].score : 0;
+
+        NSMutableArray *rawExtras = [NSMutableArray array];
         for (int i = 0; i < count; i++) {
             if (i == pick) continue;
             NSString *mv = [NSString stringWithUTF8String:lines[i].move];
-            double evWhite = 0; BOOL cm = NO; int cMate = 0;
+            double evWhite = 0; BOOL cm = NO; int cMateWhite = 0;
             if (lines[i].hasScore) {
-                if (lines[i].isMate) { cm = YES; cMate = stmWhite ? lines[i].score : -lines[i].score; }
+                if (lines[i].isMate) { cm = YES; cMateWhite = stmWhite ? lines[i].score : -lines[i].score; }
                 else { double cp = lines[i].score / 100.0; evWhite = stmWhite ? cp : -cp; }
             }
-            double evUs = (myColor == 1) ? -evWhite : evWhite;
-            int mateUs  = (myColor == 1) ? -cMate : cMate;
-            [extras addObject:@{@"move": mv, @"label": formatEvalLabel(evUs, cm, mateUs)}];
+            [rawExtras addObject:@{@"move": mv, @"evWhite": @(evWhite), @"isMate": @(cm), @"mateWhite": @(cMateWhite)}];
         }
 
         double secondWhite = 0; BOOL have2nd = NO;
@@ -2527,6 +3177,7 @@ static void fetchMove(NSString *fen) {
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             gFetching = NO;
+            if (!gEnabled) { gPendingFen = nil; return; }
             if (gPendingFen && ![gPendingFen isEqualToString:gLastFen]) {
                 NSString *next = [gPendingFen copy];
                 gPendingFen = nil;
@@ -2544,36 +3195,61 @@ static void fetchMove(NSString *fen) {
                 if (lmate) { mate = YES; mateIn = stmWhite ? lscore : -lscore; }
                 else { double cp = lscore / 100.0; rawWhite = stmWhite ? cp : -cp; }
             }
-            applyEngineResult(bm, extras, mate, mateIn, rawWhite, drawBoard);
-            if (gTrackQuality) noteUserEval(snap, mate ? 0 : rawWhite, !mate && hasScore, secondWhite, have2nd);
+
+            double bmRawWhite = rawWhite; int bmMateWhite = mateIn; BOOL bmIsMate = mate;
+            if (bmHasScore) {
+                if (bmMate) { bmIsMate = YES; bmMateWhite = stmWhite ? bmScore : -bmScore; bmRawWhite = 0; }
+                else { bmIsMate = NO; bmMateWhite = 0; double cp = bmScore / 100.0; bmRawWhite = stmWhite ? cp : -cp; }
+            }
+
+            NSMutableArray *extras = [NSMutableArray array];
+            int dispColor = effectiveDisplayColor();
+            for (NSDictionary *re in rawExtras) {
+                double evWhite = [re[@"evWhite"] doubleValue];
+                BOOL cm = [re[@"isMate"] boolValue];
+                int cMateWhite = [re[@"mateWhite"] intValue];
+                double evUs = (dispColor == 1) ? -evWhite : evWhite;
+                int mateUs  = (dispColor == 1) ? -cMateWhite : cMateWhite;
+                [extras addObject:@{@"move": re[@"move"],
+                                    @"label": formatEvalLabel(evUs, cm, mateUs),
+                                    @"rawEvalUs": @(evUs),
+                                    @"isMate": @(cm),
+                                    @"mateIn": @(mateUs)}];
+            }
+
+            applyEngineResult(bm, bmIsMate, bmMateWhite, bmRawWhite, extras, mate, mateIn, rawWhite, drawBoard);
+            if (gTrackQuality && epoch == gGameEpoch) {
+                noteUserEval(snap, mate ? 0 : rawWhite, !mate && hasScore, secondWhite, have2nd);
+            }
         });
     });
 }
 
 static __weak id gEngineCtrl = nil;
 static __weak id gHookedEngine = nil;
-static NSString *gLastEngineFEN = nil;
 
 typedef struct { uint64_t w0; uint64_t w1; } RawSwiftString;
 
-typedef RawSwiftString (*SwiftGetFenFunc)(void *self);
+typedef RawSwiftString (* __attribute__((swiftcall)) SwiftGetFenFunc)(__attribute__((swift_context)) void *self);
 static SwiftGetFenFunc gOrigSwiftGetFen = NULL;
 
-typedef NSString *(*SwiftStringBridgeFunc)(uint64_t w0, uint64_t w1);
+typedef NSString *(* __attribute__((swiftcall)) SwiftStringBridgeFunc)(uint64_t w0, uint64_t w1);
 static SwiftStringBridgeFunc gSwiftStringBridge = NULL;
 
 static NSString *gSwiftFEN = nil;
 static BOOL gSwiftHookActive = NO;
 
-static RawSwiftString hook_swiftGetFen(void *self) {
+__attribute__((swiftcall))
+static RawSwiftString hook_swiftGetFen(__attribute__((swift_context)) void *self) {
     RawSwiftString result = gOrigSwiftGetFen(self);
-    if (gSwiftStringBridge && gEnabled) {
+    if (gSwiftStringBridge && (gEnabled || gStalemateGuard || gDrawMode)) {
         @autoreleasepool {
             @try {
                 NSString *ns = gSwiftStringBridge(result.w0, result.w1);
                 if ([ns isKindOfClass:[NSString class]] && ns.length > 10
                     && [ns containsString:@"/"]) {
-                    gSwiftFEN = [ns copy];
+                    NSString *cp = [ns copy];
+                    @synchronized(gSwiftLock) { gSwiftFEN = cp; }
                 }
             } @catch (NSException *e) {}
         }
@@ -2581,18 +3257,20 @@ static RawSwiftString hook_swiftGetFen(void *self) {
     return result;
 }
 
-typedef RawSwiftString (*SwiftGetTcnFunc)(void *self);
+typedef RawSwiftString (* __attribute__((swiftcall)) SwiftGetTcnFunc)(__attribute__((swift_context)) void *self);
 static SwiftGetTcnFunc gOrigSwiftGetTcn = NULL;
 static NSString *gSwiftTCN = nil;
 
-static RawSwiftString hook_swiftGetTcn(void *self) {
+__attribute__((swiftcall))
+static RawSwiftString hook_swiftGetTcn(__attribute__((swift_context)) void *self) {
     RawSwiftString result = gOrigSwiftGetTcn(self);
-    if (gSwiftStringBridge && gEnabled) {
+    if (gSwiftStringBridge && (gEnabled || gStalemateGuard || gDrawMode)) {
         @autoreleasepool {
             @try {
                 NSString *ns = gSwiftStringBridge(result.w0, result.w1);
                 if ([ns isKindOfClass:[NSString class]] && ns.length > 0) {
-                    gSwiftTCN = [ns copy];
+                    NSString *cp = [ns copy];
+                    @synchronized(gSwiftLock) { gSwiftTCN = cp; }
                 }
             } @catch (NSException *e) {}
         }
@@ -2683,17 +3361,42 @@ static id findOnlineGame(UIView *board) {
 static BOOL drivePuzzle(UIView *board);
 
 static void enginePollTick(void) {
-    if (!gEnabled) return;
+    if (!gBtnWin) setupFloatingButton();
 
-    if (gHasEval &&
+    if (!gEnabled) {
+        if (gHasEval || gArrowLayers.count || gEvalBarLayers.count) {
+            clearArrow();
+            removeEvalBar();
+            updateFloatBtn(nil);
+            gHasEval = NO;
+            gBarHave = NO;
+        }
+        if (!gStalemateGuard && !gDrawMode && gUserArrows.count == 0 && gUserHighlights.count == 0) {
+            clearStalemateLayers();
+            return;
+        }
+    }
+
+    if ((gHasEval || gStalemateLayers.count || gUserDrawLayers.count) &&
         !(gBotBoard  && isBoardOnScreen(gBotBoard)) &&
         !(gDrawBoard && isBoardOnScreen(gDrawBoard))) {
         clearArrow();
         removeEvalBar();
-        updateFloatBtn(@"♟");
+        clearStalemateLayers();
+        if (gUserDrawLayers.count) {
+            for (CALayer *l in gUserDrawLayers) [l removeFromSuperlayer];
+            [gUserDrawLayers removeAllObjects];
+            gUserDrawBoard = nil;
+        }
+        updateFloatBtn(nil);
         gHasEval = NO;
         gBarHave = NO;
-        gLastFen = nil;
+        invalidatePositionCache();
+        gLastAutoPlayed = nil;
+        gHavePrevBoard = NO;
+        gLastBotPlacement = nil;
+        gOnlineGame = nil;
+        gActiveFen = nil;
         resetAccuracy();
     }
 
@@ -2706,88 +3409,100 @@ static void enginePollTick(void) {
 
     if (botMoreRecent) {
         if (processBotBoard(gBotBoard)) return;
-
     }
 
     if (!gOnlineGame) gOnlineGame = findOnlineGame(gBoardView);
     if (gOnlineGame) {
         if (gOnlineDrawBoard) gDrawBoard = gOnlineDrawBoard;
-        reassertArrow(gDrawBoard);
-        updateEvalBar();
-        @try {
-            typedef NSString *(*SG)(id, SEL);
-            SEL encSel = NSSelectorFromString(@"encodedMoves");
-            if ([gOnlineGame respondsToSelector:encSel]) {
-                NSString *encoded = ((SG)objc_msgSend)(gOnlineGame, encSel);
-                SEL iSel = NSSelectorFromString(@"initialFEN");
-                NSString *iFen = [gOnlineGame respondsToSelector:iSel]
-                                  ? ((SG)objc_msgSend)(gOnlineGame, iSel) : nil;
-                if (!iFen.length) iFen = @"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
-                NSString *fen = decodeTCNToFEN(iFen, encoded ?: @"");
-                if (fen.length) {
-                    parseFEN(fen);
-                    if (!(gMyColor >= 0 && gMyColor != gSide)) {
+        UIView *activeBoard = gDrawBoard ?: gBoardView;
+        if (!activeBoard || !isBoardOnScreen(activeBoard)) {
+            gOnlineGame = nil;
+        } else {
+            @try {
+                typedef NSString *(*SG)(id, SEL);
+                SEL encSel = NSSelectorFromString(@"encodedMoves");
+                if ([gOnlineGame respondsToSelector:encSel]) {
+                    NSString *encoded = ((SG)objc_msgSend)(gOnlineGame, encSel) ?: @"";
+                    SEL iSel = NSSelectorFromString(@"initialFEN");
+                    NSString *iFen = [gOnlineGame respondsToSelector:iSel]
+                                      ? ((SG)objc_msgSend)(gOnlineGame, iSel) : nil;
+                    if (!iFen.length) iFen = @"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+                    NSString *key = [NSString stringWithFormat:@"%@|%@", iFen, encoded];
+                    NSString *fen = gLastOnlineFEN;
+                    if (![key isEqualToString:gLastOnlineKey] || !fen.length) {
+                        if (encoded.length == 0 && gAccCount > 0) resetAccuracy();
+                        fen = decodeTCNToFEN(iFen, encoded);
+                        gLastOnlineKey = [key copy];
+                        gLastOnlineFEN = [fen copy];
+                    }
+                    if (fen.length) {
+                        parseFEN(fen);
+                        gActiveFen = [fen copy];
                         gForcedFlip = -1;
-                        fetchMove(fen);
+                        refreshBoardOverlays(activeBoard, fen);
+                        if (gEnabled) {
+                            if (shouldAssistSide(gSide)) {
+                                fetchMove(fen);
+                            } else {
+                                clearArrow();
+                                analyzeUserMove(fen);
+                            }
+                        }
                     } else {
-                        clearArrow();
-                        analyzeUserMove(fen);
+                        refreshBoardOverlays(activeBoard, gActiveFen);
                     }
                 }
-            }
-        } @catch (NSException *e) {}
-        return;
+            } @catch (NSException *e) {}
+            return;
+        }
     }
 
     if (gSwiftHookActive) {
-        NSString *sfn = gSwiftFEN;
+        NSString *sfn = nil;
+        NSString *tcn = nil;
+        @synchronized(gSwiftLock) {
+            sfn = gSwiftFEN;
+            tcn = gSwiftTCN;
+        }
+        NSString *resolvedFen = nil;
         if (sfn.length > 10 && [sfn containsString:@"/"]) {
-            if ([sfn isEqualToString:gLastEngineFEN]) return;
-            gLastEngineFEN = [sfn copy];
-            parseFEN(sfn);
-
-            if (gMyColor >= 0 && gMyColor != gSide) { analyzeUserMove(sfn); return; }
-
-            dbg([NSString stringWithFormat:@"SWIFT FEN: %@",
-                 [sfn substringToIndex:MIN(sfn.length, 55)]]);
-
+            resolvedFen = sfn;
+        } else if (tcn.length > 0) {
+            NSString *startFEN = @"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+            NSString *decoded = decodeTCNToFEN(startFEN, tcn);
+            if (decoded.length > 10 && [decoded containsString:@"/"]) {
+                resolvedFen = decoded;
+            }
+        }
+        if (resolvedFen.length) {
             if (!gBoardView || ![(UIView *)gBoardView window]) {
                 for (UIWindow *win in [UIApplication sharedApplication].windows) {
-                    if (win == gBtnWin || win == gMenuWin) continue;
+                    if (win == gBtnWin || win == gMenuWin || win == gDrawToolbarWin) continue;
                     UIView *board = findBoardArea(win, 0);
                     if (board) { gBoardView = board; break; }
                 }
             }
-            fetchMove(sfn);
-            return;
-        }
+            if (gBoardView && !gDrawBoard) gDrawBoard = gBoardView;
+            gActiveFen = [resolvedFen copy];
+            gForcedFlip = -1;
+            refreshBoardOverlays(gDrawBoard ?: gBoardView, resolvedFen);
 
-        NSString *tcn = gSwiftTCN;
-        if (tcn.length > 0) {
-            NSString *startFEN = @"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
-            NSString *decoded = decodeTCNToFEN(startFEN, tcn);
-            if (decoded.length > 10 && [decoded containsString:@"/"]) {
-                if ([decoded isEqualToString:gLastEngineFEN]) return;
-                gLastEngineFEN = [decoded copy];
-                parseFEN(decoded);
+            if ([resolvedFen isEqualToString:gLastEngineFEN]) return;
+            gLastEngineFEN = [resolvedFen copy];
+            parseFEN(resolvedFen);
 
-                if (gMyColor >= 0 && gMyColor != gSide) { analyzeUserMove(decoded); return; }
-
-                dbg([NSString stringWithFormat:@"SWIFT TCN→FEN: %@",
-                     [decoded substringToIndex:MIN(decoded.length, 55)]]);
-
-                if (!gBoardView || ![(UIView *)gBoardView window]) {
-                    for (UIWindow *win in [UIApplication sharedApplication].windows) {
-                        if (win == gBtnWin || win == gMenuWin) continue;
-                        UIView *board = findBoardArea(win, 0);
-                        if (board) { gBoardView = board; break; }
-                    }
-                }
-                fetchMove(decoded);
+            if (!gEnabled) return;
+            if (!shouldAssistSide(gSide)) {
+                clearArrow();
+                analyzeUserMove(resolvedFen);
                 return;
             }
+            dbg([NSString stringWithFormat:@"SWIFT FEN: %@",
+                 [resolvedFen substringToIndex:MIN(resolvedFen.length, 55)]]);
+            fetchMove(resolvedFen);
+            return;
         }
-
+        if (gDrawBoard || gBoardView) refreshBoardOverlays(gDrawBoard ?: gBoardView, gActiveFen);
         return;
     }
 
@@ -2800,6 +3515,7 @@ static void enginePollTick(void) {
 
     if (!gEngineCtrl) {
         for (UIWindow *win in [UIApplication sharedApplication].windows) {
+            if (win == gBtnWin || win == gMenuWin || win == gDrawToolbarWin) continue;
             UIViewController *root = win.rootViewController;
             if (!root) continue;
             id found = searchVCForEngine(root, 0);
@@ -2811,7 +3527,10 @@ static void enginePollTick(void) {
                 break;
             }
         }
-        if (!gEngineCtrl) return;
+        if (!gEngineCtrl) {
+            if (gDrawBoard || gBoardView) refreshBoardOverlays(gDrawBoard ?: gBoardView, gActiveFen);
+            return;
+        }
     }
 
     NSArray *fenSelNames = @[@"getCurrentFen", @"getMainLineTcnString",
@@ -2863,40 +3582,45 @@ static void enginePollTick(void) {
     }
 
     if (!fen) return;
-    if ([fen isEqualToString:gLastEngineFEN]) return;
-    gLastEngineFEN = [fen copy];
-    parseFEN(fen);
-
-    if (gMyColor >= 0 && gMyColor != gSide) return;
-
-    dbg([NSString stringWithFormat:@"ENGINE FEN: %@",
-         [fen substringToIndex:MIN(fen.length, 55)]]);
 
     if (!gBoardView || ![(UIView *)gBoardView window]) {
         for (UIWindow *win in [UIApplication sharedApplication].windows) {
-            if (win == gBtnWin || win == gMenuWin) continue;
+            if (win == gBtnWin || win == gMenuWin || win == gDrawToolbarWin) continue;
             UIView *board = findBoardArea(win, 0);
             if (board) { gBoardView = board; break; }
         }
     }
-
     gForcedFlip = -1;
-    gDrawBoard = gBoardView;
+    if (gBoardView) gDrawBoard = gBoardView;
+    gActiveFen = [fen copy];
+    refreshBoardOverlays(gDrawBoard ?: gBoardView, fen);
+
+    if ([fen isEqualToString:gLastEngineFEN]) return;
+    gLastEngineFEN = [fen copy];
+    parseFEN(fen);
+
+    if (!gEnabled) return;
+    if (!shouldAssistSide(gSide)) { clearArrow(); return; }
+
+    dbg([NSString stringWithFormat:@"ENGINE FEN: %@",
+         [fen substringToIndex:MIN(fen.length, 55)]]);
+
     fetchMove(fen);
 }
 
 typedef void (*OrigLayout)(id, SEL);
 static NSMutableDictionary *gOrigLayouts = nil;
-static NSString *gLastEncoded = nil;
 static NSDate   *gLastLayoutCheck = nil;
 
 static NSMutableSet *gClassPtrSet = nil;
+static int gLastClassCount = 0;
 static void buildClassPtrSet(void) {
     gClassPtrSet = [NSMutableSet set];
     unsigned int n = 0;
     Class *cl = objc_copyClassList(&n);
     for (unsigned int i = 0; i < n; i++)
         [gClassPtrSet addObject:[NSValue valueWithPointer:(__bridge const void *)cl[i]]];
+    gLastClassCount = (int)n;
     if (cl) free(cl);
 }
 static NSString *safeClassName(const void *p) {
@@ -2906,8 +3630,12 @@ static NSString *safeClassName(const void *p) {
     Class c = object_getClass((__bridge id)p);
     if (!c) return nil;
     if (!gClassPtrSet) buildClassPtrSet();
-    if (![gClassPtrSet containsObject:[NSValue valueWithPointer:(__bridge const void *)c]])
-        return nil;
+    if (![gClassPtrSet containsObject:[NSValue valueWithPointer:(__bridge const void *)c]]) {
+        int curCount = objc_getClassList(NULL, 0);
+        if (curCount != gLastClassCount) buildClassPtrSet();
+        if (![gClassPtrSet containsObject:[NSValue valueWithPointer:(__bridge const void *)c]])
+            return nil;
+    }
     return NSStringFromClass(c);
 }
 
@@ -2917,16 +3645,23 @@ static char      gPrevBotBoard[8][8];
 static BOOL      gHavePrevBoard = NO;
 
 static NSString *buildBotFEN(UIView *board, int *outUserColor) {
-    const uint8_t *base = (const uint8_t *)(__bridge const void *)board;
+    const void *boardPtr = (__bridge const void *)board;
+    size_t boardAlloc = malloc_size(boardPtr);
+    if (boardAlloc == 0) return nil;
+    const uint8_t *base = (const uint8_t *)boardPtr;
 
     Ivar dragIv = class_getInstanceVariable([board class], "pieceDragView");
     if (dragIv) {
-        void *dp = *(void *const *)(base + ivar_getOffset(dragIv));
-        if (safeClassName(dp) && ((__bridge UIView *)dp).subviews.count > 0) return nil;
+        ptrdiff_t dragOff = ivar_getOffset(dragIv);
+        if (dragOff >= 0 && (size_t)(dragOff + sizeof(void *)) <= boardAlloc) {
+            void *dp = *(void *const *)(base + dragOff);
+            if (safeClassName(dp) && ((__bridge UIView *)dp).subviews.count > 0) return nil;
+        }
     }
 
     Ivar povIv = class_getInstanceVariable([board class], "piecesOverlayView");
     ptrdiff_t povOff = povIv ? ivar_getOffset(povIv) : 408;
+    if (povOff < 0 || (size_t)(povOff + sizeof(void *)) > boardAlloc) return nil;
     void *povPtr = *(void *const *)(base + povOff);
     if (!safeClassName(povPtr)) return nil;
     UIView *overlay = (__bridge UIView *)povPtr;
@@ -2943,19 +3678,24 @@ static NSString *buildBotFEN(UIView *board, int *outUserColor) {
         if (![NSStringFromClass([pv class]) containsString:@"PieceView"]) continue;
 
         const void *pvp = (__bridge const void *)pv;
-        if (malloc_size(pvp) == 0) continue;
+        size_t pvAlloc = malloc_size(pvp);
+        if (pvAlloc == 0) continue;
         if (pv.layer.animationKeys.count > 0) return nil;
         if (pv.hidden || pv.alpha < 0.5) return nil;
 
         const uint8_t *pb = (const uint8_t *)pvp;
         Ivar pieceIv = class_getInstanceVariable([pv class], "piece");
         ptrdiff_t pieceOff = pieceIv ? ivar_getOffset(pieceIv) : 512;
+        if (pieceOff < 0 || (size_t)(pieceOff + 17) > pvAlloc) continue;
         uint8_t color = *(pb + pieceOff + 0);
         uint8_t type  = *(pb + pieceOff + 16);
         if (color < 1 || color > 2 || type < 1 || type > 6) continue;
 
         Ivar ghostIv = class_getInstanceVariable([pv class], "isGhost");
-        if (ghostIv && *(pb + ivar_getOffset(ghostIv))) return nil;
+        if (ghostIv) {
+            ptrdiff_t ghostOff = ivar_getOffset(ghostIv);
+            if (ghostOff >= 0 && (size_t)ghostOff < pvAlloc && *(pb + ghostOff)) return nil;
+        }
 
         CGRect f = [pv convertRect:pv.bounds toView:board];
         CGFloat cx = CGRectGetMidX(f), cy = CGRectGetMidY(f);
@@ -3118,16 +3858,20 @@ static BOOL processBotBoard(UIView *board) {
     if (!fen) return YES;
 
     setMyColor(userColor, @"processBotBoard");
+    gActiveFen = [fen copy];
     static NSString *sLastBotFen = nil;
     if (![fen isEqualToString:sLastBotFen]) {
         sLastBotFen = [fen copy];
         dbg([NSString stringWithFormat:@"BOT FEN: %@", fen]);
     }
-    if (gBotSide == userColor) {
-        fetchMove(fen);
-    } else {
-        clearArrow();
-        analyzeUserMove(fen);
+    refreshBoardOverlays(board, fen);
+    if (gEnabled) {
+        if (shouldAssistSide(gBotSide)) {
+            fetchMove(fen);
+        } else {
+            clearArrow();
+            if (gBotSide != userColor) analyzeUserMove(fen);
+        }
     }
     return YES;
 }
@@ -3178,7 +3922,12 @@ static NSString *buildPuzzleFENFromLabels(UIView *board) {
         NSString *rest = [al substringFromIndex:6];
         if (rest.length < 3) continue;
         NSString *sq = [rest substringFromIndex:rest.length - 2];
-        NSString *pieceName = [rest substringToIndex:rest.length - 2];
+        NSString *pieceName = [[rest substringToIndex:rest.length - 2]
+            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        if ([pieceName hasSuffix:@" on"]) {
+            pieceName = [[pieceName substringToIndex:pieceName.length - 3]
+                stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        }
         unichar ff = [sq characterAtIndex:0], rr = [sq characterAtIndex:1];
         if (ff < 'a' || ff > 'h' || rr < '1' || rr > '8') continue;
 
@@ -3250,6 +3999,7 @@ static BOOL drivePuzzle(UIView *board) {
     if (!pf.length) return NO;
     parseFEN(pf);
     setMyColor(gSide, @"drivePuzzle");
+    gActiveFen = [pf copy];
     static NSString *sLastPuzzleFen = nil;
     if (![pf isEqualToString:sLastPuzzleFen]) {
         sLastPuzzleFen = [pf copy];
@@ -3257,7 +4007,11 @@ static BOOL drivePuzzle(UIView *board) {
     }
     gForcedFlip = -1;
     gDrawBoard = board;
-    fetchMove(pf);
+    refreshBoardOverlays(board, pf);
+    if (gEnabled) {
+        if (shouldAssistSide(gSide)) fetchMove(pf);
+        else clearArrow();
+    }
     return YES;
 }
 
@@ -3269,12 +4023,12 @@ static void hook_layoutSubviews(id self, SEL _cmd) {
         if (origVal) {
             OrigLayout orig = NULL;
             [origVal getValue:&orig];
-            if (orig) orig(self, _cmd);
+            if (orig && orig != hook_layoutSubviews) orig(self, _cmd);
             break;
         }
         c = class_getSuperclass(c);
     }
-    if (!gEnabled) return;
+    if (!gEnabled && !gStalemateGuard && !gDrawMode && gUserArrows.count == 0 && gUserHighlights.count == 0) return;
 
     UIView *boardSelf = (UIView *)self;
     if (!boardSelf.window) return;
@@ -3284,8 +4038,7 @@ static void hook_layoutSubviews(id self, SEL _cmd) {
 
     gBoardView = boardSelf;
 
-    reassertArrow(gDrawBoard);
-    updateEvalBar();
+    refreshBoardOverlays(gDrawBoard ?: boardSelf, gActiveFen);
 
     NSDate *now = [NSDate date];
     if (gLastLayoutCheck && [now timeIntervalSinceDate:gLastLayoutCheck] < 0.5) return;
@@ -3573,16 +4326,16 @@ static void hook_layoutSubviews(id self, SEL _cmd) {
         if (!currentFEN) return;
 
         if (currentFEN.length) {
-
-            if (gMyColor >= 0 && gMyColor != gSide) {
-
+            gActiveFen = [currentFEN copy];
+            gForcedFlip = -1;
+            gDrawBoard = gOnlineDrawBoard ?: resolveDrawBoard(boardSelf);
+            refreshBoardOverlays(gDrawBoard, currentFEN);
+            if (!gEnabled) return;
+            if (!shouldAssistSide(gSide)) {
                 dispatch_async(dispatch_get_main_queue(), ^{ clearArrow(); });
                 return;
             }
             dbg([NSString stringWithFormat:@"FEN: %@", [currentFEN substringToIndex:MIN(currentFEN.length, 55)]]);
-            gForcedFlip = -1;
-
-            gDrawBoard = gOnlineDrawBoard ?: resolveDrawBoard(boardSelf);
             fetchMove(currentFEN);
         }
     } @catch (NSException *ex) {
@@ -3595,26 +4348,35 @@ static OrigSetEncoded gOrigSetEncoded = NULL;
 
 static void hook_setEncodedMoves(id self, SEL _cmd, NSString *encoded) {
     if (gOrigSetEncoded) gOrigSetEncoded(self, _cmd, encoded);
-    if (!gEnabled) return;
-    if (!encoded) encoded = @"";
+    if (!gEnabled && !gStalemateGuard && !gDrawMode) return;
+    NSString *encCopy = encoded ? [encoded copy] : @"";
     @try {
-        gOnlineGame = self;
-        gOnlineSeen = [NSDate date];
-        dumpMoveSelectors(self, @"game");
         typedef NSString *(*StrGetter)(id, SEL);
-        StrGetter strGet = (StrGetter)objc_msgSend;
         SEL iFenSel = NSSelectorFromString(@"initialFEN");
         NSString *initialFEN = nil;
-        if ([self respondsToSelector:iFenSel]) initialFEN = strGet(self, iFenSel);
+        if ([self respondsToSelector:iFenSel]) initialFEN = [((StrGetter)objc_msgSend)(self, iFenSel) copy];
         if (!initialFEN.length) initialFEN = @"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
-        NSString *currentFEN = decodeTCNToFEN(initialFEN, encoded);
-        if (currentFEN.length) {
-            parseFEN(currentFEN);
-            if (gMyColor >= 0 && gMyColor != gSide) return;
-            dbg([NSString stringWithFormat:@"FEN(setter): %@", [currentFEN substringToIndex:MIN(currentFEN.length, 55)]]);
-            gForcedFlip = -1;
-            dispatch_async(dispatch_get_main_queue(), ^{ fetchMove(currentFEN); });
-        }
+        __weak id weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!gEnabled && !gStalemateGuard && !gDrawMode) return;
+            id strongSelf = weakSelf;
+            if (strongSelf) {
+                gOnlineGame = strongSelf;
+                gOnlineSeen = [NSDate date];
+                dumpMoveSelectors(strongSelf, @"game");
+            }
+            if (encCopy.length == 0 && gAccCount > 0) resetAccuracy();
+            NSString *currentFEN = decodeTCNToFEN(initialFEN, encCopy);
+            if (currentFEN.length) {
+                parseFEN(currentFEN);
+                gActiveFen = [currentFEN copy];
+                gForcedFlip = -1;
+                refreshBoardOverlays(gDrawBoard ?: gBoardView, currentFEN);
+                if (!gEnabled || !shouldAssistSide(gSide)) return;
+                dbg([NSString stringWithFormat:@"FEN(setter): %@", [currentFEN substringToIndex:MIN(currentFEN.length, 55)]]);
+                fetchMove(currentFEN);
+            }
+        });
     } @catch (NSException *ex) {
         dbg([NSString stringWithFormat:@"setter err: %@", ex.reason]);
     }
@@ -3631,17 +4393,6 @@ static void hook_setEncodedMoves(id self, SEL _cmd, NSString *encoded) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         setupFloatingButton();
-
-        NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
-        if (![d boolForKey:PREF_SHOWN] || ![d boolForKey:PREF_CREDIT2]) {
-            [d setBool:YES forKey:PREF_SHOWN];
-            [d setBool:YES forKey:PREF_CREDIT2];
-            [d synchronize];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                showCredits();
-            });
-        }
     });
 }
 %end
@@ -3660,11 +4411,11 @@ static void installBoardHooks(void) {
         Class cls = objc_getClass(name.UTF8String);
         if (!cls) continue;
         Method m = class_getInstanceMethod(cls, layoutSel);
-        if (!m) continue;
+        if (!m || method_getImplementation(m) == (IMP)hook_layoutSubviews) continue;
 
         OrigLayout orig = NULL;
         MSHookMessageEx(cls, layoutSel, (IMP)hook_layoutSubviews, (IMP *)&orig);
-        if (orig) {
+        if (orig && orig != hook_layoutSubviews) {
             gOrigLayouts[name] = [NSValue valueWithBytes:&orig objCType:@encode(OrigLayout)];
         }
         dbg([NSString stringWithFormat:@"HOOKED layoutSubviews on %@", name]);
@@ -3681,10 +4432,10 @@ static void installBoardHooks(void) {
                 ([scName containsString:@"BoardView"] || [scName hasSuffix:@"ChessBoard"])) {
                 if (gOrigLayouts[scName]) { sSwiftBoardHooked = YES; continue; }
                 Method m = class_getInstanceMethod(scClasses[i], layoutSel);
-                if (!m) continue;
+                if (!m || method_getImplementation(m) == (IMP)hook_layoutSubviews) continue;
                 OrigLayout orig = NULL;
                 MSHookMessageEx(scClasses[i], layoutSel, (IMP)hook_layoutSubviews, (IMP *)&orig);
-                if (orig) {
+                if (orig && orig != hook_layoutSubviews) {
                     gOrigLayouts[scName] = [NSValue valueWithBytes:&orig objCType:@encode(OrigLayout)];
                 }
                 dbg([NSString stringWithFormat:@"HOOKED layoutSubviews on %@ (SwiftBoard)", scName]);
@@ -3707,66 +4458,66 @@ static void installBoardHooks(void) {
             }
         }
 
-        NSArray *fenSymbols = @[
-            @"$s16EngineController19ChessGameControllerC13getCurrentFenSSyF",
-            @"$s16EngineController19ChessGameControllerC13getCurrentFenSSyFTo",
-            @"$s16EngineController04ChessB0C13getCurrentFenSSyF",
-            @"$s16EngineController04ChessbC0C13getCurrentFenSSyF",
-        ];
-        for (NSString *sym in fenSymbols) {
-            void *ptr = dlsym(RTLD_DEFAULT, sym.UTF8String);
-            if (ptr) {
-                MSHookFunction(ptr, (void *)hook_swiftGetFen, (void **)&gOrigSwiftGetFen);
-                gSwiftHookActive = YES;
-                sSwiftFenHooked = YES;
-                dbg([NSString stringWithFormat:@"HOOKED Swift getCurrentFen: %@", sym]);
-                break;
-            }
-        }
-
-        if (!sSwiftFenHooked) {
-            NSArray *tcnSymbols = @[
-                @"$s16EngineController19ChessGameControllerC20getMainLineTcnStringSSyF",
-                @"$s16EngineController04ChessB0C20getMainLineTcnStringSSyF",
+        if (gSwiftStringBridge) {
+            NSArray *fenSymbols = @[
+                @"$s16EngineController19ChessGameControllerC13getCurrentFenSSyF",
+                @"$s16EngineController04ChessB0C13getCurrentFenSSyF",
+                @"$s16EngineController04ChessbC0C13getCurrentFenSSyF",
             ];
-            for (NSString *sym in tcnSymbols) {
-                void *ptr = dlsym(RTLD_DEFAULT, sym.UTF8String);
-                if (ptr) {
-                    MSHookFunction(ptr, (void *)hook_swiftGetTcn, (void **)&gOrigSwiftGetTcn);
-                    gSwiftHookActive = YES;
-                    sSwiftFenHooked = YES;
-                    dbg([NSString stringWithFormat:@"HOOKED Swift getMainLineTcnString: %@", sym]);
-                    break;
-                }
-            }
-        }
-
-        if (!sSwiftFenHooked) {
-
-            NSArray *broadSymbols = @[
-
-                @"$s15ChessPlayBot19ChessGameControllerC13getCurrentFenSSyF",
-                @"$s5Chess19ChessGameControllerC13getCurrentFenSSyF",
-                @"$s9ChessGame19ChessGameControllerC13getCurrentFenSSyF",
-
-                @"$s16EngineController14GameControllerC13getCurrentFenSSyF",
-                @"$s16EngineController0B0C13getCurrentFenSSyF",
-
-                @"$s16EngineController19ChessGameControllerC13getCurrentFenSSyFTj",
-                @"$s16EngineController19ChessGameControllerC13getCurrentFenSSyFTq",
-            ];
-            for (NSString *sym in broadSymbols) {
+            for (NSString *sym in fenSymbols) {
                 void *ptr = dlsym(RTLD_DEFAULT, sym.UTF8String);
                 if (ptr) {
                     MSHookFunction(ptr, (void *)hook_swiftGetFen, (void **)&gOrigSwiftGetFen);
                     gSwiftHookActive = YES;
                     sSwiftFenHooked = YES;
-                    dbg([NSString stringWithFormat:@"HOOKED Swift FEN (broad): %@", sym]);
+                    dbg([NSString stringWithFormat:@"HOOKED Swift getCurrentFen: %@", sym]);
                     break;
                 }
             }
-        }
 
+            if (!sSwiftFenHooked) {
+                NSArray *tcnSymbols = @[
+                    @"$s16EngineController19ChessGameControllerC20getMainLineTcnStringSSyF",
+                    @"$s16EngineController04ChessB0C20getMainLineTcnStringSSyF",
+                ];
+                for (NSString *sym in tcnSymbols) {
+                    void *ptr = dlsym(RTLD_DEFAULT, sym.UTF8String);
+                    if (ptr) {
+                        MSHookFunction(ptr, (void *)hook_swiftGetTcn, (void **)&gOrigSwiftGetTcn);
+                        gSwiftHookActive = YES;
+                        sSwiftFenHooked = YES;
+                        dbg([NSString stringWithFormat:@"HOOKED Swift getMainLineTcnString: %@", sym]);
+                        break;
+                    }
+                }
+            }
+
+            if (!sSwiftFenHooked) {
+
+                NSArray *broadSymbols = @[
+
+                    @"$s15ChessPlayBot19ChessGameControllerC13getCurrentFenSSyF",
+                    @"$s5Chess19ChessGameControllerC13getCurrentFenSSyF",
+                    @"$s9ChessGame19ChessGameControllerC13getCurrentFenSSyF",
+
+                    @"$s16EngineController14GameControllerC13getCurrentFenSSyF",
+                    @"$s16EngineController0B0C13getCurrentFenSSyF",
+
+                    @"$s16EngineController19ChessGameControllerC13getCurrentFenSSyFTj",
+                    @"$s16EngineController19ChessGameControllerC13getCurrentFenSSyFTq",
+                ];
+                for (NSString *sym in broadSymbols) {
+                    void *ptr = dlsym(RTLD_DEFAULT, sym.UTF8String);
+                    if (ptr) {
+                        MSHookFunction(ptr, (void *)hook_swiftGetFen, (void **)&gOrigSwiftGetFen);
+                        gSwiftHookActive = YES;
+                        sSwiftFenHooked = YES;
+                        dbg([NSString stringWithFormat:@"HOOKED Swift FEN (broad): %@", sym]);
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     static BOOL sEncodedHooked = NO;
@@ -3775,10 +4526,13 @@ static void installBoardHooks(void) {
         Class *classes = objc_copyClassList(&count);
         SEL target = NSSelectorFromString(@"setEncodedMoves:");
         for (unsigned int i = 0; i < count; i++) {
-            if (class_getInstanceMethod(classes[i], target)) {
+            Method m = class_getInstanceMethod(classes[i], target);
+            if (m && method_getImplementation(m) != (IMP)hook_setEncodedMoves) {
                 NSString *name = NSStringFromClass(classes[i]);
                 if ([name hasPrefix:@"UI"] || [name hasPrefix:@"NS"] || [name hasPrefix:@"_"]) continue;
-                MSHookMessageEx(classes[i], target, (IMP)hook_setEncodedMoves, (IMP *)&gOrigSetEncoded);
+                OrigSetEncoded orig = NULL;
+                MSHookMessageEx(classes[i], target, (IMP)hook_setEncodedMoves, (IMP *)&orig);
+                if (orig && orig != hook_setEncodedMoves) gOrigSetEncoded = orig;
                 dbg([NSString stringWithFormat:@"HOOKED setEncodedMoves: on %@", name]);
                 sEncodedHooked = YES;
                 break;
