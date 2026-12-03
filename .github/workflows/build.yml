@@ -116,26 +116,37 @@ jobs:
             echo "::warning::maia3_5m.mlpackage.zip release not found; building with Stockfish 18 only."
           fi
 
-      - name: Build .deb
+      - name: Build .deb and Chess.dylib
         env:
           THEOS: ${{ runner.temp }}/theos
         run: |
           make package FINALPACKAGE=1 messages=yes < /dev/null
-          ls -lh packages/*.deb
+          mkdir -p dist
+          DYLIB=$(find .theos/_ -name 'Chess.dylib' | head -1)
+          [ -n "$DYLIB" ] || DYLIB=".theos/obj/arm64/Chess.dylib"
+          [ -s "$DYLIB" ] || { echo "::error::Chess.dylib was not produced"; exit 1; }
+          cp "$DYLIB" dist/Chess.dylib
+          ls -lh packages/*.deb dist/Chess.dylib
 
-      - name: Publish .deb as release
+      - name: Upload Chess.dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Chess.dylib
+          path: dist/Chess.dylib
+
+      - name: Publish Chess.dylib and .deb to release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           DEB=$(ls packages/*.deb | head -1)
-          echo "built: $DEB"
+          echo "built: dist/Chess.dylib and $DEB"
           if ! gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release create latest "$DEB" \
+            gh release create latest "dist/Chess.dylib" "$DEB" \
               --repo "${{ github.repository }}" \
               --title "Chess Assistant (rolling build)" \
               --notes "Rolling dev build." \
               --prerelease
           else
-            gh release upload latest "$DEB" --repo "${{ github.repository }}" --clobber
+            gh release upload latest "dist/Chess.dylib" "$DEB" --repo "${{ github.repository }}" --clobber
           fi
-          gh release upload v2.5.2 "$DEB" --repo "${{ github.repository }}" --clobber || true
+          gh release upload v2.5.2 "dist/Chess.dylib" "$DEB" --repo "${{ github.repository }}" --clobber || true

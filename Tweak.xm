@@ -3761,7 +3761,9 @@ static __weak id gHookedEngine = nil;
 
 typedef struct { uint64_t w0; uint64_t w1; } RawSwiftString;
 
-typedef RawSwiftString (* __attribute__((swiftcall)) SwiftGetFenFunc)(__attribute__((swift_context)) void *self);
+__attribute__((swiftcall))
+static RawSwiftString hook_swiftGetFen(__attribute__((swift_context)) void *self);
+typedef decltype(&hook_swiftGetFen) SwiftGetFenFunc;
 static SwiftGetFenFunc gOrigSwiftGetFen = NULL;
 
 typedef NSString *(* __attribute__((swiftcall)) SwiftStringBridgeFunc)(uint64_t w0, uint64_t w1);
@@ -3788,7 +3790,9 @@ static RawSwiftString hook_swiftGetFen(__attribute__((swift_context)) void *self
     return result;
 }
 
-typedef RawSwiftString (* __attribute__((swiftcall)) SwiftGetTcnFunc)(__attribute__((swift_context)) void *self);
+__attribute__((swiftcall))
+static RawSwiftString hook_swiftGetTcn(__attribute__((swift_context)) void *self);
+typedef decltype(&hook_swiftGetTcn) SwiftGetTcnFunc;
 static SwiftGetTcnFunc gOrigSwiftGetTcn = NULL;
 static NSString *gSwiftTCN = nil;
 
@@ -3888,6 +3892,11 @@ static id findOnlineGame(UIView *board) {
     }
     return nil;
 }
+
+static NSString *gLastBotPlacement = nil;
+static int       gBotSide = 0;
+static char      gPrevBotBoard[8][8];
+static BOOL      gHavePrevBoard = NO;
 
 static BOOL drivePuzzle(UIView *board);
 
@@ -4187,11 +4196,6 @@ static NSString *safeClassName(const void *p) {
     }
     return NSStringFromClass(c);
 }
-
-static NSString *gLastBotPlacement = nil;
-static int       gBotSide = 0;
-static char      gPrevBotBoard[8][8];
-static BOOL      gHavePrevBoard = NO;
 
 static NSString *buildBotFEN(UIView *board, int *outUserColor) {
     const void *boardPtr = (__bridge const void *)board;
